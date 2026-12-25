@@ -1,0 +1,1145 @@
+/// XPath 1.0 over a tree, without variables and the namespace axis. Names may also be written `{uri}local`.
+namespace dx
+
+/// A member of a node set: `what` is 0 for the node itself, 1 for its text, 2 for its tail, and `3 + i` for
+/// attribute `i`. Node 0 is the document.
+@derive(Copy, Eq)
+pub struct Item { node: u32, what: u32 }
+
+/// `flat` says that the items are in document order, without repeats, and that none contains another.
+pub struct Set { items: Vec<Item>, flat: bool = true }
+
+pub enum Val {
+    Nodes(Set)
+    Num(f64)
+    Text(Vec<u8>)
+    Truth(bool)
+}
+
+@derive(Copy, Eq)
+pub enum XErr {
+    Syntax
+    Prefix
+    Function
+    Arity
+    Type
+    Variable
+    Deep
+    Predicate
+}
+
+@derive(Copy, Eq)
+enum Op {
+    Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Neg, Union,
+    Number, Literal, Call, Path, Step, Filter, Root, Here,
+}
+
+@derive(Copy, Eq)
+enum Axis {
+    Child, Descendant, DescendantSelf, Parent, Ancestor, AncestorSelf, Next, Prev, Following, Preceding, Attribute, Itself,
+}
+
+/// `a` and `b` are operands; `list` starts a chain through `next` (arguments, predicates or steps).
+@derive(Copy)
+struct Ast {
+    op: Op, a: u32 = 0, b: u32 = 0, list: u32 = 0, next: u32 = 0, num: f64 = 0.0, from: u32 = 0, to: u32 = 0,
+    axis: Axis = .Child, kind: u32 = 0, name: u32 = 0,
+}
+
+// Node tests.
+const T_NAME: u32 = 0
+const T_ANY: u32 = 1
+const T_NS: u32 = 2
+const T_NODE: u32 = 3
+const T_TEXT: u32 = 4
+const T_COMMENT: u32 = 5
+const T_PI: u32 = 6
+const T_NEVER: u32 = 7
+
+@derive(Copy, Eq)
+enum Tok { End, Name, Num, Lit, Sym, Star, OpName, Bad }
+
+struct Px { src: Vec<u8>, ns: Vec<u8>, at: u64 = 0, tok: Tok = .End, from: u64 = 0, to: u64 = 0, before: bool = false, ast: Vec<Ast>, depth: u32 = 0 }
+
+fn Px.text(p: Px) -> [u8] from { p } { p.src.view_of()[p.from..p.to] }
+fn Px.is(p: Px, s: [u8]) -> bool { p.tok != .End && p.tok != .Lit && std.bytes.eq(p.text(), s) }
+
+/// Moves to the next token. After an operand, `*` and the word operators are operators.
+fn Px.step(mut p: Px) {
+    let operand = p.before
+    while p.at < p.src.len() && blank(p.src[p.at]) { p.at += 1 }
+    p.from = p.at
+    p.before = false
+    if p.at >= p.src.len() {
+        p.to = p.at
+        p.tok = .End
+        return
+    }
+    let c = p.src[p.at]
+    let d = if p.at + 1 < p.src.len() { p.src[p.at + 1] } else { 0 }
+    if c == '"' || c == '\'' {
+        let z = std.bytes.find_byte(p.src, p.at + 1, p.src.len(), c)
+        p.from = p.at + 1
+        p.to = z
+        p.tok = if z >= p.src.len() { .Bad } else { .Lit }
+        p.at = std.num.min<u64>(z + 1, p.src.len())
+        p.before = true
+        return
+    }
+    if (c >= '0' && c <= '9') || (c == '.' && d >= '0' && d <= '9') {
+        while p.at < p.src.len() && p.src[p.at] >= '0' && p.src[p.at] <= '9' { p.at += 1 }
+        if p.at < p.src.len() && p.src[p.at] == '.' {
+            p.at += 1
+            while p.at < p.src.len() && p.src[p.at] >= '0' && p.src[p.at] <= '9' { p.at += 1 }
+        }
+        p.to = p.at
+        p.tok = .Num
+        p.before = true
+        return
+    }
+    if c == '*' {
+        p.at += 1
+        p.to = p.at
+        p.tok = if operand { .Sym } else { .Star }
+        p.before = !operand
+        return
+    }
+    let e = p.at
+    if c == '{' {
+        let z = std.bytes.find_byte(p.src, p.at, p.src.len(), '}')
+        if z < p.src.len() { e = z + 1 }
+        if e < p.src.len() && p.src[e] == '*' { e += 1 } else { e = name_end(p.src, e) }
+    } else {
+        e = name_end(p.src, p.at)
+        // `a::b` is an axis, `a:*` a namespace test.
+        let k = std.bytes.find_byte(p.src, p.at, e, ':')
+        if k < e && k > p.at {
+            if k + 1 < p.src.len() && p.src[k + 1] == ':' { e = k }
+            else if k + 1 == e && e < p.src.len() && p.src[e] == '*' { e += 1 }
+        }
+        if c == ':' { e = p.at }
+    }
+    if e > p.at {
+        p.to = e
+        p.at = e
+        p.tok = .Name
+        let s = p.text()
+        if operand && (std.bytes.eq(s, b"and") || std.bytes.eq(s, b"or") || std.bytes.eq(s, b"div") || std.bytes.eq(s, b"mod")) { p.tok = .OpName }
+        else { p.before = true }
+        return
+    }
+    let two = (c == '/' && d == '/') || (c == ':' && d == ':') || (c == '.' && d == '.') || (c == '!' && d == '=') || (c == '<' && d == '=') || (c == '>' && d == '=')
+    p.at += if two { 2u64 } else { 1u64 }
+    p.to = p.at
+    p.tok = .Sym
+    p.before = c == ')' || c == ']' || c == '.'
+}
+
+fn Px.add(mut p: Px, a: Ast) -> u32 {
+    p.ast.push(a)
+    (p.ast.len() - 1).to_u32()
+}
+
+fn Px.need(mut p: Px, s: [u8]) fails { XErr } {
+    if !p.is(s) { fail .Syntax }
+    p.step()
+}
+
+/// Precedence climbing over the binary operators.
+fn Px.expr(mut p: Px, mut t: Tree, level: u32) -> u32 fails { XErr } {
+    if level == 0 {
+        p.depth += 1
+        if p.depth > 200 { fail .Deep }
+    }
+    if level == 6 {
+        if p.is(b"-") {
+            p.step()
+            p.depth += 1
+            if p.depth > 200 { fail .Deep }
+            let a = p.expr(mut t, 6)?
+            p.depth -= 1
+            return p.add(Ast { op: .Neg, a })
+        }
+        let a = p.path(mut t)?
+        while p.is(b"|") {
+            p.step()
+            let b = p.path(mut t)?
+            a = p.add(Ast { op: .Union, a, b })
+        }
+        return a
+    }
+    let a = p.expr(mut t, level + 1)?
+    loop {
+        let op: Op = if level == 0 && p.is(b"or") && p.tok == .OpName { .Or }
+            else if level == 1 && p.is(b"and") && p.tok == .OpName { .And }
+            else if level == 2 && p.is(b"=") { .Eq }
+            else if level == 2 && p.is(b"!=") { .Ne }
+            else if level == 3 && p.is(b"<") { .Lt }
+            else if level == 3 && p.is(b"<=") { .Le }
+            else if level == 3 && p.is(b">") { .Gt }
+            else if level == 3 && p.is(b">=") { .Ge }
+            else if level == 4 && p.is(b"+") { .Add }
+            else if level == 4 && p.is(b"-") { .Sub }
+            else if level == 5 && p.is(b"*") && p.tok == .Sym { .Mul }
+            else if level == 5 && p.is(b"div") && p.tok == .OpName { .Div }
+            else if level == 5 && p.is(b"mod") && p.tok == .OpName { .Mod }
+            else { break }
+        p.step()
+        let b = p.expr(mut t, level + 1)?
+        a = p.add(Ast { op, a, b })
+    }
+    if level == 0 { p.depth -= 1 }
+    a
+}
+
+fn node_type(s: [u8]) -> u32 {
+    if std.bytes.eq(s, b"node") { T_NODE } else if std.bytes.eq(s, b"text") { T_TEXT } else if std.bytes.eq(s, b"comment") { T_COMMENT }
+    else if std.bytes.eq(s, b"processing-instruction") { T_PI } else { 0 }
+}
+
+fn Px.peek(p: Px) -> u8 {
+    let k = p.at
+    while k < p.src.len() && blank(p.src[k]) { k += 1 }
+    if k < p.src.len() { p.src[k] } else { 0 }
+}
+
+fn Px.path(mut p: Px, mut t: Tree) -> u32 fails { XErr } {
+    let head: u32 = 0
+    let call = p.tok == .Name && p.peek() == '(' && node_type(p.text()) == 0
+    if p.tok == .Num || p.tok == .Lit || call || p.is(b"(") || p.is(b"$") {
+        head = p.primary(mut t)?
+        if p.is(b"[") {
+            let list = p.predicates(mut t)?
+            head = p.add(Ast { op: .Filter, a: head, list })
+        }
+        if !p.is(b"/") && !p.is(b"//") { return head }
+    } else if p.is(b"/") {
+        head = p.add(Ast { op: .Root })
+        p.step()
+        if !p.starts_step() { return head }
+        let list = p.steps(mut t)?
+        return p.add(Ast { op: .Path, a: head, list })
+    } else if p.is(b"//") { head = p.add(Ast { op: .Root }) }
+    else {
+        head = p.add(Ast { op: .Here })
+        let list = p.steps(mut t)?
+        return p.add(Ast { op: .Path, a: head, list })
+    }
+    if p.is(b"/") { p.step() }
+    let list = p.steps(mut t)?
+    p.add(Ast { op: .Path, a: head, list })
+}
+
+fn Px.starts_step(p: Px) -> bool { p.tok == .Name || p.tok == .Star || p.is(b".") || p.is(b"..") || p.is(b"@") }
+
+fn Px.steps(mut p: Px, mut t: Tree) -> u32 fails { XErr } {
+    let first: u32 = 0
+    let last: u32 = 0
+    loop {
+        let deep = p.is(b"//")
+        if deep { p.step() }
+        let s = p.one(mut t)?
+        let from = s
+        if deep {
+            let x = p.ast[s.to_u64()]
+            if x.axis == .Child && x.list == 0 { p.ast[s.to_u64()].axis = .Descendant }
+            else { from = p.add(Ast { op: .Step, axis: .DescendantSelf, kind: T_NODE, next: s }) }
+        }
+        if first == 0 { first = from } else { p.ast[last.to_u64()].next = from }
+        last = s
+        if p.is(b"/") {
+            p.step()
+            continue
+        }
+        if !p.is(b"//") { break }
+    }
+    first
+}
+
+fn Px.one(mut p: Px, mut t: Tree) -> u32 fails { XErr } {
+    if p.is(b".") || p.is(b"..") {
+        let axis: Axis = if p.is(b".") { .Itself } else { .Parent }
+        p.step()
+        return p.add(Ast { op: .Step, axis, kind: T_NODE })
+    }
+    let axis: Axis = .Child
+    if p.is(b"@") {
+        axis = .Attribute
+        p.step()
+        p.before = false
+    } else if p.tok == .Name && p.peek() == ':' {
+        let s = p.text()
+        axis = if std.bytes.eq(s, b"child") { .Child } else if std.bytes.eq(s, b"descendant") { .Descendant }
+            else if std.bytes.eq(s, b"descendant-or-self") { .DescendantSelf } else if std.bytes.eq(s, b"parent") { .Parent }
+            else if std.bytes.eq(s, b"ancestor") { .Ancestor } else if std.bytes.eq(s, b"ancestor-or-self") { .AncestorSelf }
+            else if std.bytes.eq(s, b"following-sibling") { .Next } else if std.bytes.eq(s, b"preceding-sibling") { .Prev }
+            else if std.bytes.eq(s, b"following") { .Following } else if std.bytes.eq(s, b"preceding") { .Preceding }
+            else if std.bytes.eq(s, b"attribute") { .Attribute } else if std.bytes.eq(s, b"self") { .Itself }
+            else { fail .Syntax }
+        p.step()
+        p.need(b"::")?
+    }
+    let x = Ast { op: .Step, axis }
+    if p.tok == .Star { x.kind = T_ANY }
+    else if p.tok != .Name && p.tok != .OpName { fail .Syntax }
+    else if p.peek() == '(' {
+        x.kind = node_type(p.text())
+        if x.kind == 0 { fail .Syntax }
+        p.step()
+        p.step()
+        if x.kind == T_PI && p.tok == .Lit {
+            let v: Vec<u8> = []
+            v.push_bytes(p.text())
+            let s = t.intern(v)
+            x.name = t.name(0, s)
+            p.step()
+        }
+        if !p.is(b")") { fail .Syntax }
+    } else {
+        let v: Vec<u8> = []
+        v.push_bytes(p.text())
+        let uri: u32 = 0
+        let from: u64 = 0
+        if v[0] == '{' {
+            let z = std.bytes.find_byte(v, 0, v.len(), '}')
+            if z + 1 >= v.len() { fail .Syntax }
+            uri = t.intern(v.view_of()[1..z])
+            from = z + 1
+        } else {
+            let c = std.bytes.find_byte(v, 0, v.len(), ':')
+            if c < v.len() {
+                if c + 1 == v.len() { fail .Syntax }
+                uri = p.uri(mut t, v.view_of()[..c])?
+                from = c + 1
+            }
+        }
+        if v[from] == '*' {
+            x.kind = T_NS
+            x.name = uri
+        } else {
+            x.kind = T_NAME
+            let local = t.intern(v.view_of()[from..])
+            x.name = t.name(uri, local)
+        }
+    }
+    p.before = true
+    p.step()
+    x.list = if p.is(b"[") { p.predicates(mut t)? } else { 0 }
+    p.add(x)
+}
+
+/// The namespace of a prefix: from the given map, or the well-known ones if there is none.
+fn Px.uri(p: Px, mut t: Tree, pfx: [u8]) -> u32 fails { XErr } {
+    if std.bytes.eq(pfx, b"xml") { return XML_URI }
+    if p.ns.len() == 0 {
+        let u = t.known_uri(pfx)
+        if u == 0 || u == 34 { fail .Prefix }
+        return u
+    }
+    let i: u64 = 0
+    while i < p.ns.len() {
+        let a = std.bytes.find_byte(p.ns, i, p.ns.len(), 0)
+        let b = std.bytes.find_byte(p.ns, std.num.min<u64>(a + 1, p.ns.len()), p.ns.len(), 0)
+        if std.bytes.eq(p.ns.view_of()[i..a], pfx) { return t.intern(p.ns.view_of()[std.num.min<u64>(a + 1, b)..b]) }
+        i = b + 1
+    }
+    fail .Prefix
+}
+
+fn Px.predicates(mut p: Px, mut t: Tree) -> u32 fails { XErr } {
+    let first: u32 = 0
+    let last: u32 = 0
+    while p.is(b"[") {
+        p.step()
+        let e = p.expr(mut t, 0)?
+        if !p.is(b"]") { fail .Predicate }
+        p.step()
+        // The expression can be shared, so the chain runs over nodes of its own.
+        let k = p.add(Ast { op: .Filter, a: e })
+        if first == 0 { first = k } else { p.ast[last.to_u64()].next = k }
+        last = k
+    }
+    first
+}
+
+const FUNCTIONS: [str; 27] = [
+    "last", "position", "count", "id", "local-name", "namespace-uri", "name", "string", "concat", "starts-with",
+    "contains", "substring-before", "substring-after", "substring", "string-length", "normalize-space", "translate",
+    "boolean", "not", "true", "false", "lang", "number", "sum", "floor", "ceiling", "round",
+]
+const LEAST: [u8; 27] = [0, 0, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 0, 0, 3, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1]
+const MOST: [u8; 27] = [0, 0, 1, 1, 1, 1, 1, 1, 255, 2, 2, 2, 2, 3, 1, 1, 3, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1]
+
+fn Px.primary(mut p: Px, mut t: Tree) -> u32 fails { XErr } {
+    if p.is(b"$") { fail .Variable }
+    if p.is(b"(") {
+        p.step()
+        let e = p.expr(mut t, 0)?
+        p.need(b")")?
+        return e
+    }
+    if p.tok == .Num {
+        let v = decimal(p.text())
+        p.step()
+        return p.add(Ast { op: .Number, num: v })
+    }
+    if p.tok == .Lit {
+        let a = Ast { op: .Literal, from: p.from.to_u32(), to: p.to.to_u32() }
+        p.step()
+        return p.add(a)
+    }
+    let f: u32 = 99
+    for i in 0u64..27 { if std.bytes.eq(std.bytes.of_str(FUNCTIONS[i]), p.text()) { f = i.to_u32() } }
+    p.step()
+    p.step()
+    let first: u32 = 0
+    let last: u32 = 0
+    let n: u32 = 0
+    p.before = false
+    while !p.is(b")") {
+        if n > 0 { p.need(b",")? }
+        let e = p.expr(mut t, 0)?
+        let k = p.add(Ast { op: .Filter, a: e })
+        if first == 0 { first = k } else { p.ast[last.to_u64()].next = k }
+        last = k
+        n += 1
+        if n > 200 { fail .Deep }
+    }
+    p.step()
+    if f == 99 { fail .Function }
+    if n < LEAST[f.to_u64()].to_u32() || n > MOST[f.to_u64()].to_u32() { fail .Arity }
+    p.add(Ast { op: .Call, a: f, b: n, list: first })
+}
+
+// Evaluation
+
+@derive(Copy)
+struct Ctx { item: Item, pos: u64, size: u64, top: u32 }
+
+/// Digits with an optional sign and point; `5.` and `.5` are fine.
+fn decimal(s: [u8]) -> f64 {
+    let v: Vec<u8> = b"0"
+    let from: u64 = 0
+    if s.len() > 0 && s[0] == '-' { from = 1 }
+    for c in s[from..] { v.push(c) }
+    if s[s.len() - 1] == '.' { v.push('0') }
+    let w = std.text.from_utf8_slice(v) catch { std.Malformed { .. } => "0" }
+    let x = std.num.parse_f64(w) catch { std.Malformed { .. } => 0.0 / 0.0 }
+    if from == 1 { -x } else { x }
+}
+
+fn number(s: [u8]) -> f64 {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && blank(s[a]) { a += 1 }
+    while b > a && blank(s[b - 1]) { b -= 1 }
+    let digits = false
+    let dot = false
+    for i in a..b {
+        let c = s[i]
+        if c >= '0' && c <= '9' { digits = true }
+        else if c == '.' && !dot { dot = true }
+        else if c == '-' && i == a { continue }
+        else { return 0.0 / 0.0 }
+    }
+    if !digits { return 0.0 / 0.0 }
+    decimal(s[a..b])
+}
+
+pub fn put_number(mut o: Vec<u8>, x: f64) {
+    if x.is_nan() { o.push_str("NaN"); return }
+    if x.is_infinite() { o.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" }); return }
+    if x == 0.0 { o.push('0'); return }
+    if x.trunc() == x && x.abs() < 1000000000000000.0 {
+        if x < 0.0 { o.push('-') }
+        o.push_u64(x.abs().to_u64())
+        return
+    }
+    let s: str = ""
+    s.push_f64_shortest(x)
+    o.push_str(s)
+}
+
+/// The string value of an item.
+pub fn Tree.value_of(t: Tree, mut o: Vec<u8>, i: Item, top: u32) {
+    if i.what >= 3 { o.push_bytes(t.attr_text(i.what - 3)); return }
+    let n = t.at(if i.node == 0 { top } else { i.node })
+    if i.what == 1 || (n.kind != ELEM && i.what == 0) {
+        o.push_bytes(t.bytes(n.text, n.text_len))
+        return
+    }
+    if i.what == 2 { o.push_bytes(t.bytes(n.tail, n.tail_len)); return }
+    let from = if i.node == 0 { top } else { i.node }
+    o.push_bytes(t.bytes(n.text, n.text_len))
+    let k = from
+    let down = true
+    loop {
+        if down && t.at(k).first != 0 {
+            k = t.at(k).first
+            let x = t.at(k)
+            if x.kind == ELEM { o.push_bytes(t.bytes(x.text, x.text_len)) } else { down = false }
+            continue
+        }
+        if k == from { break }
+        let x = t.at(k)
+        o.push_bytes(t.bytes(x.tail, x.tail_len))
+        if x.next != 0 {
+            k = x.next
+            let y = t.at(k)
+            down = y.kind == ELEM
+            if down { o.push_bytes(t.bytes(y.text, y.text_len)) }
+        } else { k = x.parent; down = false }
+    }
+}
+
+fn Tree.text_val(t: Tree, v: Val, top: u32) -> Vec<u8> {
+    let o: Vec<u8> = []
+    match v {
+        .Nodes(s) => if s.items.len() > 0 { t.value_of(mut o, s.items[0], top) }
+        .Num(x) => put_number(mut o, x)
+        .Text(s) => o.push_bytes(s)
+        .Truth(b) => o.push_str(if b { "true" } else { "false" })
+    }
+    o
+}
+
+fn Tree.num_val(t: Tree, v: Val, top: u32) -> f64 {
+    match v {
+        .Num(x) => x
+        .Truth(b) => if b { 1.0 } else { 0.0 }
+        _ => number(t.text_val(v, top))
+    }
+}
+
+fn truth(v: Val) -> bool {
+    match v {
+        .Nodes(s) => s.items.len() > 0
+        .Num(x) => !(x == 0.0 || x.is_nan())
+        .Text(s) => s.len() > 0
+        .Truth(b) => b
+    }
+}
+
+/// Numbers the nodes under `top` in document order.
+fn Tree.number_nodes(mut t: Tree, top: u32) {
+    if t.numbered == top { return }
+    while t.order.len() < t.nodes.len() { t.order.push(0) }
+    let k = top
+    let i: u32 = 1
+    while k != 0 {
+        t.order[k.to_u64()] = i
+        i += 1
+        k = t.after(k, top)
+    }
+    t.numbered = top
+}
+
+fn Tree.key(t: Tree, i: Item, top: u32) -> u64 {
+    if i.node == 0 { return 0 }
+    if i.what == 2 {
+        // The tail comes after everything inside the node.
+        let k = i.node
+        while t.at(k).last != 0 { k = t.at(k).last }
+        // Tails of nested last children come before it: the outer one has the smaller number.
+        return (t.order[k.to_u64()].to_u64() << 32) | (0xffff_ffff - t.order[i.node.to_u64()].to_u64())
+    }
+    (t.order[i.node.to_u64()].to_u64() << 32) | (if i.what == 0 { 0u64 } else if i.what == 1 { 0x7000_0000u64 } else { 1 + i.what.to_u64() })
+}
+
+@derive(Copy)
+struct Keyed { key: u64, item: Item }
+
+fn Tree.tidy(mut t: Tree, mut s: Set, top: u32) {
+    if s.items.len() > 1 {
+        t.number_nodes(top)
+        let k: Vec<Keyed> = []
+        for i in 0..s.items.len() { k.push(Keyed { key: t.key(s.items[i], top), item: s.items[i] }) }
+        std.sort.sort_by_key<Keyed, u64>(mut k) { x => x.key }
+        s.items.clear()
+        for i in 0..k.len() { if i == 0 || k[i].key != k[i - 1].key { s.items.push(k[i].item) } }
+    }
+}
+
+fn Tree.passes(t: Tree, i: Item, x: Ast) -> bool {
+    if x.kind == T_NODE { return true }
+    if i.what >= 3 {
+        let n = t.attrs[(i.what - 3).to_u64()].name
+        return x.axis == .Attribute && (if x.kind == T_NAME { n == x.name } else if x.kind == T_ANY { true } else if x.kind == T_NS { t.names[n.to_u64()].uri == x.name } else { false })
+    }
+    if i.what != 0 { return x.kind == T_TEXT }
+    if i.node == 0 { return false }
+    let n = t.at(i.node)
+    if x.kind == T_NAME { return n.name == x.name && n.kind == ELEM }
+    if x.kind == T_ANY { return n.kind == ELEM }
+    if x.kind == T_NS { return n.kind == ELEM && t.names[n.name.to_u64()].uri == x.name }
+    if x.kind == T_COMMENT { return n.kind == COMMENT }
+    if x.kind == T_PI { return n.kind == PI && (x.name == 0 || n.name == x.name) }
+    false
+}
+
+@inline
+fn Tree.put(t: Tree, mut o: Vec<Item>, i: Item, x: Ast) { if t.passes(i, x) { o.push(i) } }
+
+/// Adds what `x` selects from `i`, nearest first. Text is only looked at if the test can match it.
+fn Tree.select(t: Tree, mut o: Vec<Item>, i: Item, x: Ast, top: u32) {
+    let texts = x.kind == T_NODE || x.kind == T_TEXT
+    let is_node = i.what == 0
+    let n = t.at(i.node)
+    match x.axis {
+        .Itself => t.put(mut o, i, x)
+        .Attribute => if is_node && i.node != 0 {
+            let a = n.attr
+            while a != 0 {
+                t.put(mut o, Item { node: i.node, what: a + 3 }, x)
+                a = t.attrs[a.to_u64()].next
+            }
+        }
+        .Child => if is_node {
+            if i.node == 0 { t.put(mut o, Item { node: top, what: 0 }, x) }
+            else if n.kind == ELEM {
+                if texts && n.text_len != 0 { t.put(mut o, Item { node: i.node, what: 1 }, x) }
+                let c = n.first
+                while c != 0 {
+                    let y = t.at(c)
+                    t.put(mut o, Item { node: c, what: 0 }, x)
+                    if texts && y.tail_len != 0 { t.put(mut o, Item { node: c, what: 2 }, x) }
+                    c = y.next
+                }
+            }
+        }
+        .Descendant | .DescendantSelf => {
+            if x.axis == .DescendantSelf { t.put(mut o, i, x) }
+            if is_node {
+                let from = i.node
+                if from == 0 {
+                    from = top
+                    t.put(mut o, Item { node: top, what: 0 }, x)
+                }
+                t.under(mut o, from, x, texts)
+            }
+        }
+        .Parent => if i.what == 2 { t.put(mut o, Item { node: n.parent, what: 0 }, x) }
+            else if i.what != 0 { t.put(mut o, Item { node: i.node, what: 0 }, x) }
+            else if i.node != 0 { t.put(mut o, Item { node: n.parent, what: 0 }, x) }
+        .Ancestor | .AncestorSelf => {
+            if x.axis == .AncestorSelf { t.put(mut o, i, x) }
+            if i.node != 0 {
+                let k = if i.what == 0 || i.what == 2 { n.parent } else { i.node }
+                while k != 0 {
+                    t.put(mut o, Item { node: k, what: 0 }, x)
+                    k = t.at(k).parent
+                }
+                t.put(mut o, Item { node: 0, what: 0 }, x)
+            }
+        }
+        .Next => if i.node != 0 && i.what <= 2 {
+            let c = if i.what == 1 { n.first } else { n.next }
+            if texts && i.what == 0 && n.tail_len != 0 && i.node != top { t.put(mut o, Item { node: i.node, what: 2 }, x) }
+            while c != 0 {
+                let y = t.at(c)
+                t.put(mut o, Item { node: c, what: 0 }, x)
+                if texts && y.tail_len != 0 { t.put(mut o, Item { node: c, what: 2 }, x) }
+                c = y.next
+            }
+        }
+        .Prev => if i.node != 0 && i.what != 1 && i.what <= 2 {
+            if i.what == 2 { t.put(mut o, Item { node: i.node, what: 0 }, x) }
+            let c = n.prev
+            while c != 0 {
+                let y = t.at(c)
+                if texts && y.tail_len != 0 { t.put(mut o, Item { node: c, what: 2 }, x) }
+                t.put(mut o, Item { node: c, what: 0 }, x)
+                c = y.prev
+            }
+            if texts && n.parent != 0 && t.at(n.parent).text_len != 0 { t.put(mut o, Item { node: n.parent, what: 1 }, x) }
+        }
+        .Following => if i.node != 0 {
+            let k = i.node
+            if i.what == 1 || i.what >= 3 {
+                // From inside the node: its children come next.
+                t.under(mut o, k, Ast { ..x }, texts && i.what >= 3)
+            }
+            while k != 0 && k != top {
+                let y = t.at(k)
+                if texts && y.tail_len != 0 && !(k == i.node && i.what == 2) { t.put(mut o, Item { node: k, what: 2 }, x) }
+                if y.next != 0 {
+                    k = y.next
+                    t.put(mut o, Item { node: k, what: 0 }, x)
+                    t.under(mut o, k, x, texts)
+                } else { k = y.parent }
+            }
+        }
+        .Preceding => if i.node != 0 {
+            let all: Vec<Item> = []
+            let k = i.node
+            if i.what == 2 {
+                all.push(Item { node: k, what: 0 })
+                t.under(mut all, k, x, texts)
+                std.vec_reverse(mut all)
+            }
+            for a in all { t.put(mut o, a, x) }
+            while k != 0 && k != top {
+                let y = t.at(k)
+                if y.prev != 0 {
+                    k = y.prev
+                    let part: Vec<Item> = []
+                    part.push(Item { node: k, what: 0 })
+                    t.under(mut part, k, x, texts)
+                    if texts && t.at(k).tail_len != 0 { part.push(Item { node: k, what: 2 }) }
+                    std.vec_reverse(mut part)
+                    for a in part { t.put(mut o, a, x) }
+                } else {
+                    if texts && y.parent != 0 && t.at(y.parent).text_len != 0 { t.put(mut o, Item { node: y.parent, what: 1 }, x) }
+                    k = y.parent
+                }
+            }
+        }
+    }
+}
+
+fn std.vec_reverse(mut v: Vec<Item>) {
+    let n = v.len()
+    for i in 0..n / 2 {
+        let a = v[i]
+        v[i] = v[n - 1 - i]
+        v[n - 1 - i] = a
+    }
+}
+
+/// Everything below a node that passes the test, in document order.
+fn Tree.under(t: Tree, mut o: Vec<Item>, from: u32, x: Ast, texts: bool) {
+    let n = t.at(from)
+    if n.kind != ELEM { return }
+    if !texts {
+        let k = t.after(from, from)
+        while k != 0 {
+            t.put(mut o, Item { node: k, what: 0 }, x)
+            k = t.after(k, from)
+        }
+        return
+    }
+    if n.text_len != 0 { t.put(mut o, Item { node: from, what: 1 }, x) }
+    let k = n.first
+    while k != 0 {
+        let y = t.at(k)
+        t.put(mut o, Item { node: k, what: 0 }, x)
+        if y.kind == ELEM && y.text_len != 0 { t.put(mut o, Item { node: k, what: 1 }, x) }
+        if y.first != 0 {
+            k = y.first
+            continue
+        }
+        loop {
+            let z = t.at(k)
+            if z.tail_len != 0 { t.put(mut o, Item { node: k, what: 2 }, x) }
+            if z.next != 0 {
+                k = z.next
+                break
+            }
+            k = z.parent
+            if k == from { return }
+        }
+    }
+}
+
+fn Tree.filter(mut t: Tree, p: Px, mut items: Vec<Item>, list: u32, top: u32, depth: u32) fails { XErr } {
+    let k = list
+    while k != 0 {
+        let f = p.ast[k.to_u64()]
+        let e = p.ast[f.a.to_u64()]
+        let n = items.len()
+        if e.op == .Number {
+            let want = e.num
+            let i = if want >= 1.0 && want <= n.to_f64() && want.trunc() == want { want.to_u64() } else { 0 }
+            let keep = if i > 0 { items[i - 1] } else { Item { node: 0, what: 0 } }
+            items.clear()
+            if i > 0 { items.push(keep) }
+        } else {
+            let o: u64 = 0
+            for i in 0..n {
+                let v = t.eval(p, f.a, Ctx { item: items[i], pos: i + 1, size: n, top }, depth + 1)?
+                let yes = match v { .Num(x) => x == (i + 1).to_f64(), _ => truth(v) }
+                if yes {
+                    items[o] = items[i]
+                    o += 1
+                }
+            }
+            items.truncate(o)
+        }
+        k = f.next
+    }
+}
+
+fn Tree.steps(mut t: Tree, p: Px, start: Set, first: u32, top: u32, depth: u32) -> Set fails { XErr } {
+    let cur: Vec<Item> = []
+    for i in start.items { cur.push(i) }
+    let flat = start.flat
+    let k = first
+    while k != 0 {
+        let x = p.ast[k.to_u64()]
+        let out: Vec<Item> = []
+        let part: Vec<Item> = []
+        let many = cur.len() > 1
+        for c in 0..cur.len() {
+            if x.list == 0 {
+                t.select(mut out, cur[c], x, top)
+                continue
+            }
+            part.clear()
+            t.select(mut part, cur[c], x, top)
+            t.filter(p, mut part, x.list, top, depth)?
+            for q in part { out.push(q) }
+        }
+        let s = Set { items: out }
+        let keeps = x.axis == .Child || x.axis == .Attribute || x.axis == .Itself
+        let deep = x.axis == .Descendant || x.axis == .DescendantSelf
+        let ahead = keeps || deep || x.axis == .Next || x.axis == .Following
+        if !many && !ahead { std.vec_reverse(mut s.items) }
+        else if many && !(flat && (keeps || deep)) && !(x.axis == .Itself) { t.tidy(mut s, top) }
+        flat = (keeps && (flat || !many)) || (x.axis == .Next && !many) || s.items.len() < 2
+        cur = s.items
+        k = x.next
+    }
+    Set { items: cur, flat }
+}
+
+fn compare(op: Op, a: f64, b: f64) -> bool {
+    match op { .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, _ => a >= b }
+}
+
+fn Tree.relate(t: Tree, op: Op, a: Val, b: Val, top: u32) -> bool {
+    let same = op == .Eq || op == .Ne
+    if a is .Nodes(x) {
+        if b is .Nodes(y) {
+            let bs: Vec<Vec<u8>> = []
+            for j in y.items {
+                let v: Vec<u8> = []
+                t.value_of(mut v, j, top)
+                bs.push(v)
+            }
+            for i in x.items {
+                let v: Vec<u8> = []
+                t.value_of(mut v, i, top)
+                for w in bs {
+                    if same { if std.bytes.eq(v, w) == (op == .Eq) { return true } }
+                    else if compare(op, number(v), number(w)) { return true }
+                }
+            }
+            return false
+        }
+        if same && b is .Truth(y) { return ((x.items.len() > 0) == y) == (op == .Eq) }
+        for i in x.items {
+            let v: Vec<u8> = []
+            t.value_of(mut v, i, top)
+            let yes = if b is .Text(w) { if same { std.bytes.eq(v, w) == (op == .Eq) } else { compare(op, number(v), number(w)) } }
+                else { compare(op, number(v), t.num_val(b, top)) }
+            if yes { return true }
+        }
+        return false
+    }
+    if b is .Nodes(_) {
+        let back: Op = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+        return t.relate(back, b, a, top)
+    }
+    if same {
+        if a is .Truth(_) || b is .Truth(_) { return (truth(a) == truth(b)) == (op == .Eq) }
+        if a is .Num(_) || b is .Num(_) { return compare(op, t.num_val(a, top), t.num_val(b, top)) }
+        return std.bytes.eq(t.text_val(a, top), t.text_val(b, top)) == (op == .Eq)
+    }
+    compare(op, t.num_val(a, top), t.num_val(b, top))
+}
+
+fn Tree.eval(mut t: Tree, p: Px, id: u32, c: Ctx, depth: u32) -> Val fails { XErr } {
+    if depth > 400 { fail .Deep }
+    let x = p.ast[id.to_u64()]
+    match x.op {
+        .Number => .Num(x.num)
+        .Literal => {
+            let o: Vec<u8> = []
+            o.push_bytes(p.src.view_of()[x.from.to_u64()..x.to.to_u64()])
+            .Text(o)
+        }
+        .Root => .Nodes(Set { items: [Item { node: 0, what: 0 }] })
+        .Here => .Nodes(Set { items: [c.item] })
+        .Path => {
+            let v = t.eval(p, x.a, c, depth + 1)?
+            match v {
+                .Nodes(s) => .Nodes(t.steps(p, s, x.list, c.top, depth)?)
+                _ => { fail .Type }
+            }
+        }
+        .Filter => {
+            let v = t.eval(p, x.a, c, depth + 1)?
+            match v {
+                .Nodes(s) => {
+                    let o: Vec<Item> = []
+                    for i in s.items { o.push(i) }
+                    t.filter(p, mut o, x.list, c.top, depth)?
+                    .Nodes(Set { items: o, flat: s.flat })
+                }
+                _ => { fail .Type }
+            }
+        }
+        .Union => {
+            let a = t.eval(p, x.a, c, depth + 1)?
+            let b = t.eval(p, x.b, c, depth + 1)?
+            let s = Set { items: [], flat: false }
+            match a { .Nodes(q) => { for i in q.items { s.items.push(i) } }, _ => { fail .Type } }
+            match b { .Nodes(q) => { for i in q.items { s.items.push(i) } }, _ => { fail .Type } }
+            t.tidy(mut s, c.top)
+            .Nodes(s)
+        }
+        .Or => {
+            if truth(t.eval(p, x.a, c, depth + 1)?) { return .Truth(true) }
+            .Truth(truth(t.eval(p, x.b, c, depth + 1)?))
+        }
+        .And => {
+            if !truth(t.eval(p, x.a, c, depth + 1)?) { return .Truth(false) }
+            .Truth(truth(t.eval(p, x.b, c, depth + 1)?))
+        }
+        .Neg => {
+            let v = t.eval(p, x.a, c, depth + 1)?
+            .Num(-t.num_val(v, c.top))
+        }
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let a = t.eval(p, x.a, c, depth + 1)?
+            let b = t.eval(p, x.b, c, depth + 1)?
+            .Truth(t.relate(x.op, a, b, c.top))
+        }
+        .Add | .Sub | .Mul | .Div | .Mod => {
+            let a = t.eval(p, x.a, c, depth + 1)?
+            let b = t.eval(p, x.b, c, depth + 1)?
+            let m = t.num_val(a, c.top)
+            let n = t.num_val(b, c.top)
+            .Num(match x.op { .Add => m + n, .Sub => m - n, .Mul => m * n, .Div => m / n, _ => m - n * (m / n).trunc() })
+        }
+        .Call => t.call(p, x, c, depth)?
+        .Step => { fail .Syntax }
+    }
+}
+
+fn find(h: [u8], n: [u8]) -> Option<u64> {
+    if n.len() == 0 { return .Some(0) }
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        i = std.bytes.find_byte(h, i, h.len(), n[0])
+        if i + n.len() > h.len() { return .None }
+        if std.bytes.eq(h[i..i + n.len()], n) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn chars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in s { if c < 0x80 || c >= 0xc0 { n += 1 } }
+    n
+}
+
+fn char_len(s: [u8], i: u64) -> u64 {
+    let n: u64 = 1
+    while i + n < s.len() && s[i + n] >= 0x80 && s[i + n] < 0xc0 { n += 1 }
+    n
+}
+
+fn Tree.call(mut t: Tree, p: Px, x: Ast, c: Ctx, depth: u32) -> Val fails { XErr } {
+    if x.a == 0 { return .Num(c.size.to_f64()) }
+    if x.a == 1 { return .Num(c.pos.to_f64()) }
+    if x.a == 19 { return .Truth(true) }
+    if x.a == 20 { return .Truth(false) }
+    let args: Vec<Val> = []
+    let k = x.list
+    while k != 0 {
+        let f = p.ast[k.to_u64()]
+        args.push(t.eval(p, f.a, c, depth + 1)?)
+        k = f.next
+    }
+    if x.b == 0 { args.push(.Nodes(Set { items: [c.item] })) }
+    let top = c.top
+    if x.a == 2 || (x.a >= 4 && x.a <= 6) || x.a == 23 {
+        if args[0] is .Nodes(s) {
+            if x.a == 2 { return .Num(s.items.len().to_f64()) }
+            if x.a == 23 {
+                let sum = 0.0
+                for i in s.items {
+                    let v: Vec<u8> = []
+                    t.value_of(mut v, i, top)
+                    sum += number(v)
+                }
+                return .Num(sum)
+            }
+            let o: Vec<u8> = []
+            if s.items.len() > 0 {
+                let i = s.items[0]
+                let name: u32 = 0
+                let pfx: u32 = 0
+                if i.what >= 3 {
+                    name = t.attrs[(i.what - 3).to_u64()].name
+                    pfx = t.attrs[(i.what - 3).to_u64()].pfx
+                } else if i.what == 0 && i.node != 0 && (t.at(i.node).kind == ELEM || t.at(i.node).kind == PI) {
+                    name = t.at(i.node).name
+                    pfx = t.at(i.node).pfx
+                }
+                let n = t.names[name.to_u64()]
+                if name != 0 {
+                    if x.a == 5 { o.push_bytes(t.string(n.uri)) }
+                    else {
+                        if x.a == 6 && pfx != 0 {
+                            o.push_bytes(t.string(pfx))
+                            o.push(':')
+                        }
+                        o.push_bytes(t.string(n.local))
+                    }
+                }
+            }
+            return .Text(o)
+        }
+        fail .Type
+    }
+    if x.a == 3 { return .Nodes(Set { items: [] }) }
+    if x.a == 17 { return .Truth(truth(args[0])) }
+    if x.a == 18 { return .Truth(!truth(args[0])) }
+    if x.a == 22 { return .Num(t.num_val(args[0], top)) }
+    if x.a >= 24 {
+        let v = t.num_val(args[0], top)
+        return .Num(if x.a == 24 { v.floor() } else if x.a == 25 { v.ceil() } else if v.is_nan() || v.is_infinite() { v } else { (v + 0.5).floor() })
+    }
+    let a = t.text_val(args[0], top)
+    if x.a == 7 { return .Text(a) }
+    if x.a == 14 { return .Num(chars(a).to_f64()) }
+    let o: Vec<u8> = []
+    if x.a == 15 {
+        let gap = false
+        for ch in a {
+            if blank(ch) { gap = o.len() > 0; continue }
+            if gap { o.push(' '); gap = false }
+            o.push(ch)
+        }
+        return .Text(o)
+    }
+    if x.a == 21 {
+        let space = t.intern(b"lang")
+        let name = t.name(XML_URI, space)
+        let n = c.item.node
+        while n != 0 {
+            let q = t.get_attr(n, name)
+            if q != 0 {
+                let v = t.attr_text(q)
+                if v.len() < a.len() || (v.len() > a.len() && v[a.len()] != '-') { return .Truth(false) }
+                for i in 0..a.len() { if (v[i] | 32) != (a[i] | 32) { return .Truth(false) } }
+                return .Truth(true)
+            }
+            n = t.at(n).parent
+        }
+        return .Truth(false)
+    }
+    if x.a == 8 {
+        for v in args { o.push_bytes(t.text_val(v, top)) }
+        return .Text(o)
+    }
+    if x.a == 13 {
+        let from = (t.num_val(args[1], top) + 0.5).floor()
+        let to = if x.b == 3 { from + (t.num_val(args[2], top) + 0.5).floor() } else { 1.0 / 0.0 }
+        let i: u64 = 0
+        let pos = 1.0
+        while i < a.len() {
+            let n = char_len(a, i)
+            if pos >= from && pos < to { o.push_bytes(a.view_of()[i..i + n]) }
+            pos += 1.0
+            i += n
+        }
+        return .Text(o)
+    }
+    let b = t.text_val(args[1], top)
+    if x.a == 9 { return .Truth(a.len() >= b.len() && std.bytes.eq(a.view_of()[..b.len()], b)) }
+    let hit = find(a, b)
+    if x.a == 10 { return .Truth(hit is .Some(_)) }
+    if x.a == 11 {
+        if hit is .Some(i) { o.push_bytes(a.view_of()[..i]) }
+        return .Text(o)
+    }
+    if x.a == 12 {
+        if hit is .Some(i) { o.push_bytes(a.view_of()[i + b.len()..]) }
+        return .Text(o)
+    }
+    // translate
+    let d = t.text_val(args[2], top)
+    let i: u64 = 0
+    while i < a.len() {
+        let n = char_len(a, i)
+        let j: u64 = 0
+        let e: u64 = 0
+        let found = false
+        while j < b.len() {
+            let m = char_len(b, j)
+            if m == n && std.bytes.eq(b.view_of()[j..j + m], a.view_of()[i..i + n]) { found = true; break }
+            j += m
+            if e < d.len() { e += char_len(d, e) }
+        }
+        if !found { o.push_bytes(a.view_of()[i..i + n]) } else if e < d.len() { o.push_bytes(d.view_of()[e..e + char_len(d, e)]) }
+        i += n
+    }
+    .Text(o)
+}
+
+/// Evaluates an expression at a node. `ns` is `prefix 0 uri 0` pairs, or empty for the well-known prefixes.
+pub fn Tree.xpath(mut t: Tree, id: u32, src: [u8], ns: [u8]) -> Val fails { XErr } {
+    let p = Px { src: [], ns: [], ast: [] }
+    p.src.push_bytes(src)
+    p.ns.push_bytes(ns)
+    p.ast.push(Ast { op: .Step })
+    p.step()
+    let e = p.expr(mut t, 0)?
+    if p.tok != .End { fail .Syntax }
+    let top = t.top_of(id)
+    let v = t.eval(p, e, Ctx { item: Item { node: id, what: 0 }, pos: 1, size: 1, top }, 0)?
+    v
+}
+
+fn put_u64(mut o: Vec<u8>, x: u64) { for i in 0u64..8 { o.push((x >> (i * 8)).to_u8()) } }
+
+/// The result for Python: a type letter and the data.
+pub fn Tree.give(t: Tree, v: Val) -> Vec<u8> {
+    let o: Vec<u8> = []
+    match v {
+        .Num(x) => { o.push('F'); put_u64(mut o, x.to_bits()) }
+        .Truth(b) => o.push_str(if b { "T" } else { "U" })
+        .Text(s) => { o.push('S'); o.push_bytes(s) }
+        .Nodes(s) => {
+            let plain = true
+            for i in s.items { if i.what != 0 { plain = false } }
+            if plain {
+                o.push('N')
+                for i in 0u64..7 { o.push(0) }
+                for i in s.items { if i.node != 0 { put_u64(mut o, t.ref_of(i.node)) } }
+            } else {
+                // Each item is its node, its kind, the length of its text and name, and both.
+                o.push('L')
+                for i in s.items {
+                    if i.node == 0 { continue }
+                    put_u64(mut o, t.ref_of(i.node))
+                    let v: Vec<u8> = []
+                    if i.what != 0 { t.value_of(mut v, i, 0) }
+                    let name: Vec<u8> = []
+                    if i.what >= 3 { t.clark(mut name, t.attrs[(i.what - 3).to_u64()].name) }
+                    put_u64(mut o, std.num.min<u64>(i.what.to_u64(), 3))
+                    put_u64(mut o, v.len())
+                    put_u64(mut o, name.len())
+                    o.push_bytes(v)
+                    o.push_bytes(name)
+                }
+            }
+        }
+    }
+    o
+}
+
+/// `{uri}local`, or `local` without a namespace.
+pub fn Tree.clark(t: Tree, mut o: Vec<u8>, name: u32) {
+    let n = t.names[name.to_u64()]
+    if n.uri != 0 {
+        o.push('{')
+        o.push_bytes(t.string(n.uri))
+        o.push('}')
+    }
+    o.push_bytes(t.string(n.local))
+}

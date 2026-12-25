@@ -1,0 +1,118 @@
+/// The zip container. The reader takes ordinary archives only and says no to anything unusual, which Python's
+/// `zipfile` then looks at.
+namespace dx
+
+@derive(Copy)
+pub struct Entry { from: u64, name: u64, name_len: u64, size: u64, full: u64, crc: u32, method: u32 }
+
+fn le16(s: [u8], i: u64) -> u64 { s[i].to_u64() | (s[i + 1].to_u64() << 8) }
+fn le32(s: [u8], i: u64) -> u64 { le16(s, i) | (le16(s, i + 2) << 16) }
+
+/// The entries of an archive, or `None` if it is damaged or unusual.
+pub fn zip_entries(s: [u8]) -> Option<Vec<Entry>> {
+    if s.len() < 22 || s.len() > 0xffff_0000 { return .None }
+    let e = s.len() - 22
+    let least = if e > 65535 { e - 65535 } else { 0 }
+    while le32(s, e) != 0x06054b50 {
+        if e == least { return .None }
+        e -= 1
+    }
+    let n = le16(s, e + 10)
+    let size = le32(s, e + 12)
+    let from = le32(s, e + 16)
+    if le16(s, e + 4) != 0 || le16(s, e + 6) != 0 || le16(s, e + 8) != n || n == 65535 || e + 22 + le16(s, e + 20) != s.len() || from + size != e { return .None }
+    let v: Vec<Entry> = []
+    let i = from
+    for _ in 0..n {
+        if i + 46 > e || le32(s, i) != 0x02014b50 { return .None }
+        let flags = le16(s, i + 8)
+        let method = le16(s, i + 10)
+        let packed = le32(s, i + 20)
+        let full = le32(s, i + 24)
+        let len = le16(s, i + 28)
+        let end = i + 46 + len + le16(s, i + 30) + le16(s, i + 32)
+        let at = le32(s, i + 42)
+        if end > e || flags & 0x2061 != 0 || (method != 0 && method != 8) || packed == 0xffff_ffff || full == 0xffff_ffff || at + 30 > from { return .None }
+        let name = s[i + 46..i + 46 + len]
+        for c in name { if c >= 0x80 || c < ' ' || c == '\\' { return .None } }
+        if le32(s, at) != 0x04034b50 || le16(s, at + 26) != len || at + 30 + len > from || !std.bytes.eq(s[at + 30..at + 30 + len], name) { return .None }
+        let data = at + 30 + len + le16(s, at + 28)
+        if data + packed > from || (method == 0 && packed != full) { return .None }
+        for x in v { if std.bytes.eq(s[x.name..x.name + x.name_len], name) { return .None } }
+        v.push(Entry { from: data, name: i + 46, name_len: len, size: packed, full, crc: le32(s, i + 16).to_u32(), method: method.to_u32() })
+        if v.len() > 4096 { return .None }
+        i = end
+    }
+    if i != e { return .None }
+    .Some(v)
+}
+
+/// The data of an entry, checked against its sum.
+pub fn zip_data(s: [u8], x: Entry) -> Option<Vec<u8>> {
+    let raw = s[x.from..x.from + x.size]
+    // Deflate cannot do better than about 1032 to 1.
+    if x.full > x.size * 1040 + 64 { return .None }
+    let o: Vec<u8> = []
+    if x.method == 0 { o.push_bytes(raw) }
+    else {
+        o = std.compress.deflate.inflate_into_exact(raw, x.full, x.size * 8 + 8) catch { _ => return .None }
+    }
+    if o.len() != x.full || std.hash.crc32(o) != x.crc { return .None }
+    .Some(o)
+}
+
+/// An archive being written.
+pub struct Writer { out: Vec<u8>, dir: Vec<u8>, count: u64 = 0, scratch: std.compress.deflate.CompressScratch }
+
+fn put16(mut o: Vec<u8>, x: u64) {
+    o.push((x & 255).to_u8())
+    o.push(((x >> 8) & 255).to_u8())
+}
+fn put32(mut o: Vec<u8>, x: u64) {
+    put16(mut o, x & 0xffff)
+    put16(mut o, x >> 16)
+}
+
+/// Adds a file. `stamp` is its DOS date and time.
+pub fn Writer.add(mut w: Writer, name: [u8], data: [u8], stamp: u64) {
+    let at = w.out.len()
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(data, 6, mut w.scratch, mut packed)
+    let head: Vec<u8> = []
+    put16(mut head, 20)
+    put16(mut head, if ascii(name) { 0 } else { 0x800 })
+    put16(mut head, 8)
+    put32(mut head, stamp)
+    put32(mut head, std.hash.crc32(data).to_u64())
+    put32(mut head, packed.len())
+    put32(mut head, data.len())
+    put16(mut head, name.len())
+    put16(mut head, 0)
+    put32(mut w.out, 0x04034b50)
+    w.out.push_bytes(head)
+    w.out.push_bytes(name)
+    w.out.push_bytes(packed)
+    put32(mut w.dir, 0x02014b50)
+    put16(mut w.dir, 0x0314)
+    w.dir.push_bytes(head)
+    put16(mut w.dir, 0)
+    put16(mut w.dir, 0)
+    put16(mut w.dir, 0)
+    put32(mut w.dir, 0o600 << 16)
+    put32(mut w.dir, at)
+    w.dir.push_bytes(name)
+    w.count += 1
+}
+
+pub fn Writer.finish(mut w: Writer) {
+    let at = w.out.len()
+    w.out.push_bytes(w.dir)
+    let size = w.dir.len()
+    put32(mut w.out, 0x06054b50)
+    put32(mut w.out, 0)
+    put16(mut w.out, w.count)
+    put16(mut w.out, w.count)
+    put32(mut w.out, size)
+    put32(mut w.out, at)
+    put16(mut w.out, 0)
+}

@@ -1,0 +1,775 @@
+/// The XML document: nodes in one array, linked by index, with names and strings interned per tree.
+/// Text follows the ElementTree model: every node has a `text` and a `tail`.
+namespace dx
+
+/// Addresses of the few Python C functions the library calls, and of `None`.
+@repr(C) @derive(Copy)
+pub struct Api { str_new: u64, bytes_new: u64, incref: u64, none: u64 }
+
+/// `text` and `tail` are offsets in `Tree.heap`; 0 means there is none.
+@derive(Copy)
+pub struct Node {
+    name: u32, pfx: u32, parent: u32, first: u32, last: u32, next: u32, prev: u32,
+    attr: u32, ns: u32, text: u32, text_len: u32, tail: u32, tail_len: u32, kind: u32,
+}
+
+@derive(Copy)
+pub struct Attr { name: u32, pfx: u32, off: u32, len: u32, next: u32 }
+
+@derive(Copy)
+pub struct Ns { pfx: u32, uri: u32, next: u32 }
+
+/// `code` is the position in `VOC` for WordprocessingML names, else 0.
+@derive(Copy)
+pub struct Name { uri: u32, local: u32, code: u32 }
+
+pub const ELEM: u32 = 0
+pub const COMMENT: u32 = 1
+pub const PI: u32 = 2
+pub const ENTITY: u32 = 3
+
+pub struct Tree {
+    heap: Vec<u8>
+    nodes: Vec<Node>
+    attrs: Vec<Attr>
+    nss: Vec<Ns>
+    sbuf: Vec<u8>
+    soff: Vec<u32>
+    shash: Vec<u32>
+    names: Vec<Name>
+    nhash: Vec<u32>
+    root: u32 = 0
+    ns_count: u32 = 0
+    err: Vec<u8>
+    seqs: Vec<u32>
+    /// The top whose nodes `order` numbers, or 0 after a change.
+    numbered: u32 = 0
+    order: Vec<u32>
+    freed: Vec<u32>
+}
+
+/// Known prefixes and their namespaces: prefix `k` is string `2k + 1`, its namespace string `2k + 2`.
+pub const KNOWN: [str; 34] = [
+    "w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "xml", "http://www.w3.org/XML/1998/namespace",
+    "r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "a", "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "pic", "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    "wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+    "dc", "http://purl.org/dc/elements/1.1/",
+    "dcterms", "http://purl.org/dc/terms/",
+    "dcmitype", "http://purl.org/dc/dcmitype/",
+    "xsi", "http://www.w3.org/2001/XMLSchema-instance",
+    "m", "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "c", "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "dgm", "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+    "sl", "http://schemas.openxmlformats.org/schemaLibrary/2006/main",
+    "w14", "http://schemas.microsoft.com/office/word/2010/wordml",
+    "xs", "http://www.w3.org/2001/XMLSchema",
+]
+pub const W_URI: u32 = 2
+pub const XML_PFX: u32 = 3
+pub const XML_URI: u32 = 4
+const KNOWN_LAST: u32 = 34
+
+const VOC: [str; 32] = [
+    "", "p", "r", "t", "br", "cr", "tab", "noBreakHyphen", "ptab", "hyperlink", "lastRenderedPageBreak", "drawing",
+    "tbl", "tr", "tc", "tcPr", "gridSpan", "vMerge", "tblGrid", "gridCol", "trPr", "gridBefore", "gridAfter", "pPr",
+    "sectPr", "rPr", "body", "style", "name", "type", "val", "styleId",
+]
+pub const P: u32 = 1
+pub const R: u32 = 2
+pub const T: u32 = 3
+pub const BR: u32 = 4
+pub const CR: u32 = 5
+pub const TAB: u32 = 6
+pub const NBH: u32 = 7
+pub const PTAB: u32 = 8
+pub const HLINK: u32 = 9
+pub const LRPB: u32 = 10
+pub const DRAWING: u32 = 11
+pub const TBL: u32 = 12
+pub const TR: u32 = 13
+pub const TC: u32 = 14
+pub const TCPR: u32 = 15
+pub const GRIDSPAN: u32 = 16
+pub const VMERGE: u32 = 17
+pub const TBLGRID: u32 = 18
+pub const GRIDCOL: u32 = 19
+pub const TRPR: u32 = 20
+pub const GRIDBEFORE: u32 = 21
+pub const PPR: u32 = 23
+pub const SECTPR: u32 = 24
+pub const RPR: u32 = 25
+pub const BODY: u32 = 26
+pub const STYLE: u32 = 27
+pub const NAME: u32 = 28
+pub const TYPE: u32 = 29
+pub const VAL: u32 = 30
+pub const STYLEID: u32 = 31
+
+@overflow(wrap)
+fn hash(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ std.bytes.load_u64_le(s, i)) * 0x9e3779b97f4a7c15
+        h ^= h >> 29
+        i += 8
+    }
+    while i < s.len() {
+        h = (h ^ s[i].to_u64()) * 0x100000001b3
+        i += 1
+    }
+    h = h * 0x9e3779b97f4a7c15
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+fn hash2(a: u32, b: u32) -> u64 {
+    let h: u64 = ((a.to_u64() << 32) | b.to_u64()) * 0x9e3779b97f4a7c15
+    h ^ (h >> 31)
+}
+
+pub fn Tree.new() -> Tree {
+    let t = Tree {
+        heap: [], nodes: [], attrs: [], nss: [], sbuf: [], soff: [], shash: Vec.filled<u32>(128, 0),
+        names: [], nhash: Vec.filled<u32>(128, 0), err: [], seqs: [], order: [], freed: [],
+    }
+    t.soff.push(0)
+    let _ = t.intern(b"")
+    for s in KNOWN { let _ = t.intern(std.bytes.of_str(s)) }
+    t.names.push(Name { uri: 0, local: 0, code: 0 })
+    t.attrs.push(Attr { name: 0, pfx: 0, off: 0, len: 0, next: 0 })
+    t.nss.push(Ns { pfx: 0, uri: 0, next: 0 })
+    t.nodes.push(Node { name: 0, pfx: 0, parent: 0, first: 0, last: 0, next: 0, prev: 0, attr: 0, ns: 0, text: 0, text_len: 0, tail: 0, tail_len: 0, kind: 9 })
+    t
+}
+
+@inline
+pub fn Tree.string(t: Tree, id: u32) -> [u8] from { t } {
+    let i = id.to_u64()
+    t.sbuf.view_of()[t.soff[i].to_u64()..t.soff[i + 1].to_u64()]
+}
+
+fn Tree.lookup(t: Tree, s: [u8]) -> Option<u32> {
+    let mask = t.shash.len() - 1
+    let k = hash(s) & mask
+    while t.shash[k] != 0 {
+        let id = t.shash[k] - 1
+        if std.bytes.eq(t.string(id), s) { return .Some(id) }
+        k = (k + 1) & mask
+    }
+    .None
+}
+
+pub fn Tree.intern(mut t: Tree, s: [u8]) -> u32 {
+    if t.lookup(s) is .Some(id) { return id }
+    let id = (t.soff.len() - 1).to_u32()
+    t.sbuf.push_bytes(s)
+    t.soff.push(t.sbuf.len().to_u32())
+    if (id.to_u64() + 1) * 2 > t.shash.len() {
+        let n = t.shash.len() * 2
+        t.shash = Vec.filled<u32>(n, 0)
+        for i in 0..id { t.put_hash(i) }
+    }
+    t.put_hash(id)
+    id
+}
+
+fn Tree.put_hash(mut t: Tree, id: u32) {
+    let mask = t.shash.len() - 1
+    let k = hash(t.string(id)) & mask
+    while t.shash[k] != 0 { k = (k + 1) & mask }
+    t.shash[k] = id + 1
+}
+
+/// The number of a name if the tree has it.
+pub fn Tree.find_name(t: Tree, uri: u32, local: u32) -> u32 {
+    let mask = t.nhash.len() - 1
+    let k = hash2(uri, local) & mask
+    while t.nhash[k] != 0 {
+        let id = t.nhash[k]
+        let n = t.names[id.to_u64()]
+        if n.uri == uri && n.local == local { return id }
+        k = (k + 1) & mask
+    }
+    0
+}
+
+pub fn Tree.name(mut t: Tree, uri: u32, local: u32) -> u32 {
+    let hit = t.find_name(uri, local)
+    if hit != 0 { return hit }
+    let id = t.names.len().to_u32()
+    let code: u32 = 0
+    if uri == W_URI {
+        let s = t.string(local)
+        for i in 1u64..32 { if std.bytes.eq(std.bytes.of_str(VOC[i]), s) { code = i.to_u32() } }
+    }
+    t.names.push(Name { uri, local, code })
+    if t.names.len() * 2 > t.nhash.len() {
+        let n = t.nhash.len() * 2
+        t.nhash = Vec.filled<u32>(n, 0)
+        for i in 1u32..id { t.put_name(i) }
+    }
+    t.put_name(id)
+    id
+}
+
+fn Tree.put_name(mut t: Tree, id: u32) {
+    let n = t.names[id.to_u64()]
+    let mask = t.nhash.len() - 1
+    let k = hash2(n.uri, n.local) & mask
+    while t.nhash[k] != 0 { k = (k + 1) & mask }
+    t.nhash[k] = id
+}
+
+/// The uri string of a well-known prefix, or 0.
+pub fn Tree.known_uri(t: Tree, pfx: [u8]) -> u32 {
+    match t.lookup(pfx) {
+        .Some(id) => if id >= 1 && id < KNOWN_LAST && id % 2 == 1 { id + 1 } else { 0 }
+        .None => 0
+    }
+}
+
+@derive(Copy)
+pub struct QName { name: u32, pfx: u32 }
+
+/// Reads `{uri}local`, `pfx:local` (well-known prefixes only) or `local`; the prefix is 0 for the first form.
+pub fn Tree.qname(mut t: Tree, s: [u8]) -> QName {
+    if s.len() > 0 && s[0] == '{' {
+        let end = std.bytes.find_byte(s, 0, s.len(), '}')
+        if end < s.len() {
+            let uri = t.intern(s[1..end])
+            let local = t.intern(s[end + 1..])
+            return QName { name: t.name(uri, local), pfx: 0 }
+        }
+    }
+    let c = std.bytes.find_byte(s, 0, s.len(), ':')
+    if c < s.len() {
+        let uri = t.known_uri(s[..c])
+        let local = t.intern(s[c + 1..])
+        return QName { name: t.name(uri, local), pfx: if uri == 0 { 0 } else { uri - 1 } }
+    }
+    let local = t.intern(s)
+    QName { name: t.name(0, local), pfx: 0 }
+}
+
+/// Like `qname`, but does not add anything: 0 if the tree does not have the name.
+pub fn Tree.find_qname(t: Tree, s: [u8]) -> u32 {
+    let uri: u32 = 0
+    let from: u64 = 0
+    if s.len() > 0 && s[0] == '{' {
+        let end = std.bytes.find_byte(s, 0, s.len(), '}')
+        if end == s.len() { return 0 }
+        let .Some(u) = t.lookup(s[1..end]) else { return 0 }
+        uri = u
+        from = end + 1
+    } else {
+        let c = std.bytes.find_byte(s, 0, s.len(), ':')
+        if c < s.len() {
+            uri = t.known_uri(s[..c])
+            from = c + 1
+        }
+    }
+    let .Some(l) = t.lookup(s[from..]) else { return 0 }
+    t.find_name(uri, l)
+}
+
+@inline
+pub fn Tree.at(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+@inline
+pub fn Tree.code(t: Tree, id: u32) -> u32 { t.names[t.nodes[id.to_u64()].name.to_u64()].code }
+
+/// What Python gets for a node: kind, name and index in one number; 0 is no node.
+@inline
+pub fn Tree.ref_of(t: Tree, id: u32) -> u64 {
+    if id == 0 { return 0 }
+    let n = t.at(id)
+    (n.kind.to_u64() << 56) | (n.name.to_u64() << 32) | id.to_u64()
+}
+
+pub fn Tree.add_node(mut t: Tree, kind: u32, name: u32, pfx: u32) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node { name, pfx, parent: 0, first: 0, last: 0, next: 0, prev: 0, attr: 0, ns: 0, text: 0, text_len: 0, tail: 0, tail_len: 0, kind })
+    id
+}
+
+/// Links a loose node into `parent` before `before`, or last if that is 0.
+pub fn Tree.link(mut t: Tree, parent: u32, before: u32, id: u32) {
+    t.numbered = 0
+    let prev = if before == 0 { t.at(parent).last } else { t.at(before).prev }
+    t.nodes[id.to_u64()].parent = parent
+    t.nodes[id.to_u64()].next = before
+    t.nodes[id.to_u64()].prev = prev
+    if prev == 0 { t.nodes[parent.to_u64()].first = id } else { t.nodes[prev.to_u64()].next = id }
+    if before == 0 { t.nodes[parent.to_u64()].last = id } else { t.nodes[before.to_u64()].prev = id }
+}
+
+pub fn Tree.unlink(mut t: Tree, id: u32) {
+    t.numbered = 0
+    let n = t.at(id)
+    if n.parent == 0 {
+        // Nodes that were taken out can still be next to each other.
+        if n.prev != 0 { t.nodes[n.prev.to_u64()].next = n.next }
+        if n.next != 0 { t.nodes[n.next.to_u64()].prev = n.prev }
+        t.nodes[id.to_u64()].next = 0
+        t.nodes[id.to_u64()].prev = 0
+        return
+    }
+    t.freed.push(id)
+    if n.prev == 0 { t.nodes[n.parent.to_u64()].first = n.next } else { t.nodes[n.prev.to_u64()].next = n.next }
+    if n.next == 0 { t.nodes[n.parent.to_u64()].last = n.prev } else { t.nodes[n.next.to_u64()].prev = n.prev }
+    t.nodes[id.to_u64()].parent = 0
+    t.nodes[id.to_u64()].next = 0
+    t.nodes[id.to_u64()].prev = 0
+}
+
+/// Puts `id` before or after a node without a parent. That works for one that was taken out, not for a root.
+pub fn Tree.link_free(mut t: Tree, at: u32, id: u32, before: bool) -> bool {
+    let free = false
+    for x in t.freed { if x == at { free = true; break } }
+    if !free { return false }
+    t.unlink(id)
+    let n = t.at(at)
+    let (prev, next) = if before { (n.prev, at) } else { (at, n.next) }
+    t.nodes[id.to_u64()].prev = prev
+    t.nodes[id.to_u64()].next = next
+    if prev != 0 { t.nodes[prev.to_u64()].next = id }
+    if next != 0 { t.nodes[next.to_u64()].prev = id }
+    t.freed.push(id)
+    t.numbered = 0
+    true
+}
+
+/// The next node in document order inside `top`, or 0.
+@inline
+pub fn Tree.after(t: Tree, id: u32, top: u32) -> u32 {
+    let n = t.at(id)
+    if n.first != 0 { return n.first }
+    t.after_skip(id, top)
+}
+
+/// As `after`, without going into the children of `id`.
+pub fn Tree.after_skip(t: Tree, id: u32, top: u32) -> u32 {
+    let k = id
+    while k != top && k != 0 {
+        let n = t.at(k)
+        if n.next != 0 { return n.next }
+        k = n.parent
+    }
+    0
+}
+
+/// Adds bytes to the heap; the offset is never 0.
+pub fn Tree.store(mut t: Tree, s: [u8]) -> u32 {
+    if t.heap.len() == 0 { t.heap.push(0) }
+    let at = t.heap.len().to_u32()
+    t.heap.push_bytes(s)
+    at
+}
+
+@inline
+pub fn Tree.bytes(t: Tree, off: u32, len: u32) -> [u8] from { t } {
+    t.heap.view_of()[off.to_u64()..off.to_u64() + len.to_u64()]
+}
+
+pub fn Tree.get_attr(t: Tree, id: u32, name: u32) -> u32 {
+    let a = t.at(id).attr
+    while a != 0 {
+        let x = t.attrs[a.to_u64()]
+        if x.name == name { return a }
+        a = x.next
+    }
+    0
+}
+
+pub fn Tree.attr_text(t: Tree, a: u32) -> [u8] from { t } {
+    let x = t.attrs[a.to_u64()]
+    t.bytes(x.off, x.len)
+}
+
+/// Sets an attribute; the prefix is worked out from the namespaces in scope.
+pub fn Tree.set_attr(mut t: Tree, id: u32, name: u32, want: u32, value: [u8]) {
+    let off = t.store(value)
+    let len = value.len().to_u32()
+    let a = t.get_attr(id, name)
+    if a != 0 {
+        t.attrs[a.to_u64()].off = off
+        t.attrs[a.to_u64()].len = len
+        return
+    }
+    let uri = t.names[name.to_u64()].uri
+    let pfx = if uri == 0 { 0u32 } else { t.prefix_for(id, uri, want, true) }
+    let new = t.attrs.len().to_u32()
+    t.attrs.push(Attr { name, pfx, off, len, next: 0 })
+    let last = t.at(id).attr
+    if last == 0 {
+        t.nodes[id.to_u64()].attr = new
+        return
+    }
+    while t.attrs[last.to_u64()].next != 0 { last = t.attrs[last.to_u64()].next }
+    t.attrs[last.to_u64()].next = new
+}
+
+pub fn Tree.del_attr(mut t: Tree, id: u32, name: u32) -> bool {
+    let a = t.at(id).attr
+    let prev: u32 = 0
+    while a != 0 {
+        let x = t.attrs[a.to_u64()]
+        if x.name == name {
+            if prev == 0 { t.nodes[id.to_u64()].attr = x.next } else { t.attrs[prev.to_u64()].next = x.next }
+            return true
+        }
+        prev = a
+        a = x.next
+    }
+    false
+}
+
+/// The namespace a prefix means at a node: `None` if it is not declared.
+pub fn Tree.uri_of(t: Tree, id: u32, pfx: u32) -> Option<u32> {
+    if pfx == XML_PFX { return .Some(XML_URI) }
+    let k = id
+    while k != 0 {
+        let n = t.at(k)
+        let d = n.ns
+        while d != 0 {
+            let x = t.nss[d.to_u64()]
+            if x.pfx == pfx { return .Some(x.uri) }
+            d = x.next
+        }
+        k = n.parent
+    }
+    .None
+}
+
+/// A prefix declared for `uri` at a node. An attribute cannot use the default namespace.
+pub fn Tree.find_prefix(t: Tree, id: u32, uri: u32, attr: bool) -> Option<u32> {
+    if uri == XML_URI { return .Some(XML_PFX) }
+    let k = id
+    while k != 0 {
+        let n = t.at(k)
+        let d = n.ns
+        while d != 0 {
+            let x = t.nss[d.to_u64()]
+            if x.uri == uri && !(attr && x.pfx == 0) && (k == id || t.uri_of(id, x.pfx) == .Some(uri)) { return .Some(x.pfx) }
+            d = x.next
+        }
+        k = n.parent
+    }
+    .None
+}
+
+pub fn Tree.declare(mut t: Tree, id: u32, pfx: u32, uri: u32) {
+    let new = t.nss.len().to_u32()
+    t.nss.push(Ns { pfx, uri, next: 0 })
+    let last = t.at(id).ns
+    if last == 0 {
+        t.nodes[id.to_u64()].ns = new
+        return
+    }
+    while t.nss[last.to_u64()].next != 0 { last = t.nss[last.to_u64()].next }
+    t.nss[last.to_u64()].next = new
+}
+
+fn Tree.declares(t: Tree, id: u32, pfx: u32) -> bool {
+    let d = t.at(id).ns
+    while d != 0 {
+        let x = t.nss[d.to_u64()]
+        if x.pfx == pfx { return true }
+        d = x.next
+    }
+    false
+}
+
+/// Finds a prefix for `uri` at `id`, or declares one there: `want` if it is free, else a made-up one.
+pub fn Tree.prefix_for(mut t: Tree, id: u32, uri: u32, want: u32, attr: bool) -> u32 {
+    if t.find_prefix(id, uri, attr) is .Some(p) { return p }
+    let pfx = want
+    if pfx == 0 && attr {
+        // lxml knows a usual prefix for a few namespaces.
+        if uri == 16 || uri == 22 || uri == 34 { pfx = uri - 1 }
+    }
+    if (pfx == 0 && attr) || t.uri_of(id, pfx) is .Some(_) {
+        loop {
+            let s: Vec<u8> = b"ns"
+            s.push_u64(t.ns_count.to_u64())
+            t.ns_count += 1
+            pfx = t.intern(s)
+            if t.uri_of(id, pfx) is .None { break }
+        }
+    }
+    t.declare(id, pfx, uri)
+    pfx
+}
+
+/// After a subtree got a new parent (or none): drops declarations the new place already has and gives every
+/// name a prefix that is valid there.
+pub fn Tree.settle(mut t: Tree, top: u32, strip: bool) {
+    let k = if strip { top } else { 0 }
+    while k != 0 {
+        let n = t.at(k)
+        if n.ns != 0 && n.parent != 0 {
+            let d = n.ns
+            let prev: u32 = 0
+            while d != 0 {
+                let x = t.nss[d.to_u64()]
+                if t.find_prefix(n.parent, x.uri, false) is .Some(_) {
+                    if prev == 0 { t.nodes[k.to_u64()].ns = x.next } else { t.nss[prev.to_u64()].next = x.next }
+                } else { prev = d }
+                d = x.next
+            }
+        }
+        k = t.after(k, top)
+    }
+    k = top
+    while k != 0 {
+        let n = t.at(k)
+        if n.kind == ELEM {
+            let uri = t.names[n.name.to_u64()].uri
+            if uri != 0 && t.uri_of(k, n.pfx) != .Some(uri) {
+                let p = t.settle_prefix(k, top, uri, n.pfx, false)
+                t.nodes[k.to_u64()].pfx = p
+            }
+            let a = n.attr
+            while a != 0 {
+                let x = t.attrs[a.to_u64()]
+                let u = t.names[x.name.to_u64()].uri
+                if u != 0 && (x.pfx == 0 || t.uri_of(k, x.pfx) != .Some(u)) {
+                    let p = t.settle_prefix(k, top, u, x.pfx, true)
+                    t.attrs[a.to_u64()].pfx = p
+                }
+                a = x.next
+            }
+        }
+        k = t.after(k, top)
+    }
+}
+
+fn Tree.settle_prefix(mut t: Tree, id: u32, top: u32, uri: u32, want: u32, attr: bool) -> u32 {
+    if t.find_prefix(id, uri, attr) is .Some(p) { return p }
+    t.prefix_for(top, uri, want, attr)
+}
+
+/// Whether `id` is `top` or inside it.
+pub fn Tree.inside(t: Tree, id: u32, top: u32) -> bool {
+    let k = id
+    while k != 0 {
+        if k == top { return true }
+        k = t.at(k).parent
+    }
+    false
+}
+
+pub fn Tree.top_of(t: Tree, id: u32) -> u32 {
+    let k = id
+    while t.at(k).parent != 0 { k = t.at(k).parent }
+    k
+}
+
+// Writing
+
+fn put_text(mut o: Vec<u8>, s: [u8]) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '<' || c == '>' || c == '&' || c == '\r' {
+            o.push_bytes(s[from..i])
+            if c == '<' { o.push_str("&lt;") } else if c == '>' { o.push_str("&gt;") } else if c == '&' { o.push_str("&amp;") } else { o.push_str("&#13;") }
+            from = i + 1
+        }
+    }
+    o.push_bytes(s[from..])
+}
+
+fn put_attr(mut o: Vec<u8>, s: [u8]) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c < ' ' || c == '<' || c == '>' || c == '&' || c == '"' {
+            o.push_bytes(s[from..i])
+            if c == '<' { o.push_str("&lt;") } else if c == '>' { o.push_str("&gt;") } else if c == '&' { o.push_str("&amp;") }
+            else if c == '"' { o.push_str("&quot;") } else {
+                o.push_str("&#")
+                o.push_u64(c.to_u64())
+                o.push(';')
+            }
+            from = i + 1
+        }
+    }
+    o.push_bytes(s[from..])
+}
+
+fn Tree.put_name_to(t: Tree, mut o: Vec<u8>, pfx: u32, name: u32) {
+    if pfx != 0 {
+        o.push_bytes(t.string(pfx))
+        o.push(':')
+    }
+    o.push_bytes(t.string(t.names[name.to_u64()].local))
+}
+
+fn Tree.put_ns(t: Tree, mut o: Vec<u8>, d: Ns) {
+    o.push_str(" xmlns")
+    if d.pfx != 0 {
+        o.push(':')
+        o.push_bytes(t.string(d.pfx))
+    }
+    o.push_str("=\"")
+    put_attr(mut o, t.string(d.uri))
+    o.push('"')
+}
+
+/// Declares a prefix as the nearest element from `from` upwards does, unless that is done.
+fn Tree.put_used(t: Tree, mut o: Vec<u8>, mut seen: Vec<u32>, from: u32, pfx: u32) {
+    if seen.contains(pfx) { return }
+    let k = from
+    while k != 0 {
+        let d = t.at(k).ns
+        while d != 0 {
+            let x = t.nss[d.to_u64()]
+            if x.pfx == pfx {
+                t.put_ns(mut o, x)
+                seen.push(pfx)
+                return
+            }
+            d = x.next
+        }
+        k = t.at(k).parent
+    }
+}
+
+fn Tree.open_tag(t: Tree, mut o: Vec<u8>, id: u32, outer: bool) {
+    let n = t.at(id)
+    o.push('<')
+    t.put_name_to(mut o, n.pfx, n.name)
+    let seen: Vec<u32> = []
+    let k = id
+    while k != 0 {
+        let d = t.at(k).ns
+        while d != 0 {
+            let x = t.nss[d.to_u64()]
+            if !seen.contains(x.pfx) {
+                t.put_ns(mut o, x)
+                if outer { seen.push(x.pfx) }
+            }
+            d = x.next
+        }
+        if outer && k == id && n.parent != 0 {
+            // libxml2 copies the top first, which adds the namespaces it uses itself before the others.
+            if n.pfx != 0 || t.names[n.name.to_u64()].uri != 0 { t.put_used(mut o, mut seen, n.parent, n.pfx) }
+            let a = n.attr
+            while a != 0 {
+                let x = t.attrs[a.to_u64()]
+                if x.pfx != 0 { t.put_used(mut o, mut seen, n.parent, x.pfx) }
+                a = x.next
+            }
+        }
+        // The top of the output also gets what its ancestors declare.
+        k = if outer { t.at(k).parent } else { 0 }
+    }
+    let a = n.attr
+    while a != 0 {
+        let x = t.attrs[a.to_u64()]
+        o.push(' ')
+        t.put_name_to(mut o, x.pfx, x.name)
+        o.push_str("=\"")
+        put_attr(mut o, t.bytes(x.off, x.len))
+        o.push('"')
+        a = x.next
+    }
+}
+
+fn put_indent(mut o: Vec<u8>, level: u64) {
+    for i in 0..std.num.min<u64>(level, 30) { o.push_str("  ") }
+}
+
+fn Tree.has_text(t: Tree, id: u32) -> bool {
+    let n = t.at(id)
+    if n.text != 0 { return true }
+    let c = n.first
+    while c != 0 {
+        let x = t.at(c)
+        if x.tail != 0 || x.kind == ENTITY { return true }
+        c = x.next
+    }
+    false
+}
+
+fn Tree.put_special(t: Tree, mut o: Vec<u8>, n: Node) {
+    if n.kind == COMMENT {
+        o.push_str("<!--")
+        o.push_bytes(t.bytes(n.text, n.text_len))
+        o.push_str("-->")
+    } else if n.kind == PI {
+        o.push_str("<?")
+        o.push_bytes(t.string(t.names[n.name.to_u64()].local))
+        if n.text != 0 {
+            o.push(' ')
+            o.push_bytes(t.bytes(n.text, n.text_len))
+        }
+        o.push_str("?>")
+    } else {
+        o.push('&')
+        o.push_bytes(t.string(t.names[n.name.to_u64()].local))
+        o.push(';')
+    }
+}
+
+/// Writes a subtree as libxml2 does. `pretty` puts elements without text on lines of their own.
+pub fn Tree.write(t: Tree, mut o: Vec<u8>, top: u32, pretty: bool, tail: bool) {
+    let id = top
+    let level: u64 = 0
+    // The level at which text was met: nothing below it is indented.
+    let flat: u64 = std.u64.MAX
+    if !pretty { flat = 0 }
+    let down = true
+    loop {
+        let n = t.at(id)
+        if down {
+            if level < flat { put_indent(mut o, level) }
+            if n.kind != ELEM { t.put_special(mut o, n) }
+            else {
+                t.open_tag(mut o, id, id == top)
+                if n.first == 0 && n.text == 0 { o.push_str("/>") }
+                else {
+                    o.push('>')
+                    if n.text != 0 { put_text(mut o, t.bytes(n.text, n.text_len)) }
+                    if n.first != 0 {
+                        if level < flat && t.has_text(id) { flat = level + 1 }
+                        level += 1
+                        if level < flat { o.push('\n') }
+                        id = n.first
+                        continue
+                    }
+                    o.push_str("</")
+                    t.put_name_to(mut o, n.pfx, n.name)
+                    o.push('>')
+                }
+            }
+        } else {
+            // Back from the last child.
+            level -= 1
+            if level + 1 < flat { put_indent(mut o, level) }
+            if pretty && flat == level + 1 { flat = std.u64.MAX }
+            o.push_str("</")
+            t.put_name_to(mut o, n.pfx, n.name)
+            o.push('>')
+        }
+        if id == top { break }
+        if n.tail != 0 { put_text(mut o, t.bytes(n.tail, n.tail_len)) }
+        if level < flat { o.push('\n') }
+        if n.next != 0 {
+            id = n.next
+            down = true
+        } else {
+            id = n.parent
+            down = false
+        }
+    }
+    let n = t.at(top)
+    if tail && n.tail != 0 { put_text(mut o, t.bytes(n.tail, n.tail_len)) }
+    if pretty { o.push('\n') }
+}

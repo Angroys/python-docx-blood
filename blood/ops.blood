@@ -1,0 +1,598 @@
+/// WordprocessingML on top of the tree: reading text and tables, and adding children where the schema wants them.
+namespace dx
+
+/// The child order of the elements the library adds to: the parent, then its children. `=` shares the place of
+/// the one before; `^` means that children go to the front instead of the end.
+const SEQUENCES: [str; 28] = [
+    "w:pPr w:pStyle w:keepNext w:keepLines w:pageBreakBefore w:framePr w:widowControl w:numPr w:suppressLineNumbers w:pBdr w:shd w:tabs w:suppressAutoHyphens w:kinsoku w:wordWrap w:overflowPunct w:topLinePunct w:autoSpaceDE w:autoSpaceDN w:bidi w:adjustRightInd w:snapToGrid w:spacing w:ind w:contextualSpacing w:mirrorIndents w:suppressOverlap w:jc w:textDirection w:textAlignment w:textboxTightWrap w:outlineLvl w:divId w:cnfStyle w:rPr w:sectPr w:pPrChange",
+    "w:rPr w:rStyle w:rFonts w:b w:bCs w:i w:iCs w:caps w:smallCaps w:strike w:dstrike w:outline w:shadow w:emboss w:imprint w:noProof w:snapToGrid w:vanish w:webHidden w:color w:spacing w:w w:kern w:position w:sz w:szCs w:highlight w:u w:effect w:bdr w:shd w:fitText w:vertAlign w:rtl w:cs w:em w:lang w:eastAsianLayout w:specVanish w:oMath",
+    "w:p ^ w:pPr",
+    "w:r ^ w:rPr",
+    "w:tc ^ w:tcPr",
+    "w:tr ^ w:tblPrEx w:trPr",
+    "w:body w:p =w:tbl w:sectPr",
+    "w:tblPr w:tblStyle w:tblpPr w:tblOverlap w:bidiVisual w:tblStyleRowBandSize w:tblStyleColBandSize w:tblW w:jc w:tblCellSpacing w:tblInd w:tblBorders w:shd w:tblLayout w:tblCellMar w:tblLook w:tblCaption w:tblDescription w:tblPrChange",
+    "w:tcPr w:cnfStyle w:tcW w:gridSpan w:hMerge w:vMerge w:tcBorders w:shd w:noWrap w:tcMar w:textDirection w:tcFitText w:vAlign w:hideMark w:headers w:cellIns w:cellDel w:cellMerge w:tcPrChange",
+    "w:trPr w:cnfStyle w:divId w:gridBefore w:gridAfter w:wBefore w:wAfter w:cantSplit w:trHeight w:tblHeader w:tblCellSpacing w:jc w:hidden w:ins w:del w:trPrChange",
+    "w:tblGrid w:gridCol w:tblGridChange",
+    "w:sectPr w:headerReference =w:footerReference w:footnotePr w:endnotePr w:type w:pgSz w:pgMar w:paperSrc w:pgBorders w:lnNumType w:pgNumType w:cols w:formProt w:vAlign w:noEndnote w:titlePg w:textDirection w:bidi w:rtlGutter w:docGrid w:printerSettings w:sectPrChange",
+    "w:style w:name w:aliases w:basedOn w:next w:link w:autoRedefine w:hidden w:uiPriority w:semiHidden w:unhideWhenUsed w:qFormat w:locked w:personal w:personalCompose w:personalReply w:rsid w:pPr w:rPr w:tblPr w:trPr w:tcPr w:tblStylePr",
+    "w:styles w:latentStyles w:style",
+    "w:numPr w:ilvl w:numId w:numberingChange w:ins",
+    "w:lvlOverride w:startOverride w:lvl",
+    "w:numbering w:num w:numIdMacAtCleanup",
+    "w:settings w:evenAndOddHeaders w:bookFoldRevPrinting w:bookFoldPrinting w:bookFoldPrintingSheets w:drawingGridHorizontalSpacing w:drawingGridVerticalSpacing w:displayHorizontalDrawingGridEvery w:displayVerticalDrawingGridEvery w:doNotUseMarginsForDrawingGridOrigin w:drawingGridHorizontalOrigin w:drawingGridVerticalOrigin w:doNotShadeFormData w:noPunctuationKerning w:characterSpacingControl w:printTwoOnOne w:strictFirstAndLastChars w:noLineBreaksAfter w:noLineBreaksBefore w:savePreviewPicture w:doNotValidateAgainstSchema w:saveInvalidXml w:ignoreMixedContent w:alwaysShowPlaceholderText w:doNotDemarcateInvalidXml w:saveXmlDataOnly w:useXSLTWhenSaving w:saveThroughXslt w:showXMLTags w:alwaysMergeEmptyNamespace w:updateFields w:hdrShapeDefaults w:footnotePr w:endnotePr w:compat w:docVars w:rsids m:mathPr w:attachedSchema w:themeFontLang w:clrSchemeMapping w:doNotIncludeSubdocsInStats w:doNotAutoCompressPictures w:forceUpgrade w:captions w:readModeInkLockDown w:smartTagType sl:schemaLibrary w:shapeDefaults w:doNotEmbedSmartTags w:decimalSymbol w:listSeparator",
+    "a:xfrm a:off a:ext",
+    "pic:blipFill a:blip a:srcRect a:tile a:stretch",
+    "pic:spPr a:xfrm a:custGeom a:prstGeom a:ln a:effectLst a:effectDag a:scene3d a:sp3d a:extLst",
+    "", "", "", "", "", "", "",
+]
+
+/// Steps through words separated by blanks; returns the next word's span, empty at the end.
+fn word(s: [u8], at: u64) -> (u64, u64) {
+    let a = at
+    while a < s.len() && s[a] == ' ' { a += 1 }
+    let b = a
+    while b < s.len() && s[b] != ' ' { b += 1 }
+    (a, b)
+}
+
+/// Which sequence belongs to a name: its number plus one, or 0.
+fn Tree.sequence(mut t: Tree, name: u32) -> u32 {
+    while t.seqs.len() <= name { t.seqs.push(99) }
+    let hit = t.seqs[name.to_u64()]
+    if hit != 99 { return hit }
+    let r: u32 = 0
+    for i in 0u64..28 {
+        let s = std.bytes.of_str(SEQUENCES[i])
+        let (a, b) = word(s, 0)
+        if b > a && t.find_qname(s[a..b]) == name { r = i.to_u32() + 1 }
+    }
+    t.seqs[name.to_u64()] = r
+    r
+}
+
+pub fn Tree.first_named(t: Tree, id: u32, name: u32) -> u32 {
+    if name == 0 { return 0 }
+    let c = t.at(id).first
+    while c != 0 {
+        let n = t.at(c)
+        if n.name == name && n.kind == ELEM { return c }
+        c = n.next
+    }
+    0
+}
+
+/// The first child with the first of the given names that there is a child for.
+pub fn Tree.first_of(t: Tree, id: u32, names: [u8]) -> u32 {
+    let at: u64 = 0
+    loop {
+        let (a, b) = word(names, at)
+        if a == b { return 0 }
+        let c = t.first_named(id, t.find_qname(names[a..b]))
+        if c != 0 { return c }
+        at = b
+    }
+}
+
+/// Puts a loose element where the schema wants it.
+pub fn Tree.place(mut t: Tree, parent: u32, id: u32) {
+    let k = t.sequence(t.at(parent).name)
+    if k == 0 {
+        t.link(parent, 0, id)
+        return
+    }
+    let s = std.bytes.of_str(SEQUENCES[(k - 1).to_u64()])
+    let (_, at) = word(s, 0)
+    let front = false
+    let seen = false
+    let before: u32 = 0
+    let left: u32 = 0
+    loop {
+        let (a, b) = word(s, at)
+        if a == b { break }
+        at = b
+        if s[a] == '^' { front = true; continue }
+        let shared = s[a] == '='
+        let name = t.find_qname(s[(if shared { a + 1 } else { a })..b])
+        if name == t.at(id).name && name != 0 { seen = true; continue }
+        if seen && !front {
+            if shared { continue }
+            before = t.first_named(parent, name)
+            if before != 0 { break }
+        }
+        if !seen && front {
+            let c = t.first_named(parent, name)
+            if c != 0 { left = c }
+        }
+    }
+    if front && seen { before = if left != 0 { t.at(left).next } else { t.at(parent).first } }
+    t.link(parent, before, id)
+}
+
+/// Adds a new, empty child named `pfx:local`.
+pub fn Tree.make(mut t: Tree, parent: u32, name: [u8]) -> u32 {
+    let q = t.qname(name)
+    let id = t.add_node(ELEM, q.name, q.pfx)
+    t.place(parent, id)
+    t.give_prefix(id, q)
+    id
+}
+
+fn Tree.give_prefix(mut t: Tree, id: u32, q: QName) {
+    let uri = t.names[q.name.to_u64()].uri
+    if uri == 0 { return }
+    let want = q.pfx
+    // The new element's own declaration is dropped if its place has any prefix for the namespace.
+    let p = t.prefix_for(id, uri, want, false)
+    t.nodes[id.to_u64()].pfx = p
+}
+
+pub fn Tree.remove_named(mut t: Tree, id: u32, name: u32) {
+    if name == 0 { return }
+    let c = t.at(id).first
+    while c != 0 {
+        let n = t.at(c)
+        if n.name == name && n.kind == ELEM { t.unlink(c) }
+        c = n.next
+    }
+}
+
+// Text
+
+fn Tree.w_attr(t: Tree, code: u32, id: u32) -> u32 {
+    let a = t.at(id).attr
+    while a != 0 {
+        let x = t.attrs[a.to_u64()]
+        if t.names[x.name.to_u64()].code == code { return a }
+        a = x.next
+    }
+    0
+}
+
+pub fn Tree.run_text(t: Tree, mut o: Vec<u8>, run: u32) {
+    let c = t.at(run).first
+    while c != 0 {
+        let n = t.at(c)
+        if n.kind == ELEM {
+            let k = t.names[n.name.to_u64()].code
+            if k == T { o.push_bytes(t.bytes(n.text, n.text_len)) }
+            else if k == TAB || k == PTAB { o.push('\t') }
+            else if k == CR { o.push('\n') }
+            else if k == NBH { o.push('-') }
+            else if k == BR {
+                let a = t.w_attr(TYPE, c)
+                if a == 0 || std.bytes.eq(t.attr_text(a), b"textWrapping") { o.push('\n') }
+            }
+        }
+        c = n.next
+    }
+}
+
+/// The text of a paragraph or of a hyperlink.
+pub fn Tree.para_text(t: Tree, mut o: Vec<u8>, p: u32, links: bool) {
+    let c = t.at(p).first
+    while c != 0 {
+        let k = t.code(c)
+        if k == R { t.run_text(mut o, c) } else if k == HLINK && links { t.para_text(mut o, c, false) }
+        c = t.at(c).next
+    }
+}
+
+pub fn Tree.cell_text(t: Tree, mut o: Vec<u8>, tc: u32) {
+    let c = t.at(tc).first
+    let any = false
+    while c != 0 {
+        if t.code(c) == P {
+            if any { o.push('\n') }
+            any = true
+            t.para_text(mut o, c, true)
+        }
+        c = t.at(c).next
+    }
+}
+
+/// What Python's `str.strip` takes off.
+fn py_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn padded(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    let (a, _) = char_at(s, 0)
+    let i = s.len() - 1
+    while i > 0 && s[i] >= 0x80 && s[i] < 0xc0 { i -= 1 }
+    let (b, _) = char_at(s, i)
+    py_blank(a) || py_blank(b)
+}
+
+pub fn Tree.set_text(mut t: Tree, id: u32, s: [u8]) {
+    t.nodes[id.to_u64()].text = t.store(s)
+    t.nodes[id.to_u64()].text_len = s.len().to_u32()
+}
+
+/// Appends text to a run as `w:t`, `w:tab` and `w:br`. False if it holds a character XML has no place for.
+pub fn Tree.add_run_text(mut t: Tree, run: u32, s: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        let c: u8 = if i < s.len() { s[i] } else { 0 }
+        if i < s.len() && c != '\t' && c != '\n' && c != '\r' { continue }
+        if i > from {
+            if !all_chars(s[from..i]) { return false }
+            let id = t.make(run, b"w:t")
+            t.set_text(id, s[from..i])
+            if padded(s[from..i]) {
+                let q = t.qname(b"xml:space")
+                t.set_attr(id, q.name, 0, b"preserve")
+            }
+        }
+        if c == '\t' { let _ = t.make(run, b"w:tab") } else if i < s.len() { let _ = t.make(run, b"w:br") }
+        from = i + 1
+    }
+    true
+}
+
+/// Removes every child element, except those with the code `keep`.
+pub fn Tree.clear(mut t: Tree, id: u32, keep: u32) {
+    let c = t.at(id).first
+    while c != 0 {
+        let n = t.at(c)
+        if n.kind == ELEM && (keep == 0 || t.names[n.name.to_u64()].code != keep) { t.unlink(c) }
+        c = n.next
+    }
+}
+
+// Paths such as `w:pPr/w:jc@w:val`
+
+/// Walks a path of children. Returns the last element, or 0; `make` adds what is missing.
+pub fn Tree.walk(mut t: Tree, id: u32, path: [u8], make: bool) -> u32 {
+    let k = id
+    let at: u64 = 0
+    while at < path.len() {
+        let e = std.bytes.find_byte(path, at, path.len(), '/')
+        let c = t.first_named(k, t.find_qname(path[at..e]))
+        if c == 0 {
+            if !make { return 0 }
+            c = t.make(k, path[at..e])
+        }
+        k = c
+        at = e + 1
+    }
+    k
+}
+
+// Tables
+
+const ODD: u64 = 0xffff_ffff_ffff_fffe
+
+/// A small positive number, or 0 for anything Python has to look at.
+fn small(s: [u8]) -> u64 {
+    if s.len() == 0 || s.len() > 4 { return 0 }
+    let v: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return 0 }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+fn Tree.child(t: Tree, id: u32, code: u32) -> u32 {
+    let c = t.at(id).first
+    while c != 0 {
+        if t.code(c) == code { return c }
+        c = t.at(c).next
+    }
+    0
+}
+
+/// The grid span of a cell and whether it continues the one above; the span is 0 if Python has to look.
+fn Tree.span(t: Tree, tc: u32) -> (u64, bool) {
+    let pr = t.child(tc, TCPR)
+    if pr == 0 { return (1, false) }
+    let n: u64 = 1
+    let g = t.child(pr, GRIDSPAN)
+    if g != 0 {
+        let a = t.w_attr(VAL, g)
+        if a == 0 { return (0, false) }
+        n = small(t.attr_text(a))
+    }
+    let m = t.child(pr, VMERGE)
+    if m == 0 { return (n, false) }
+    let a = t.w_attr(VAL, m)
+    (n, a == 0 || std.bytes.eq(t.attr_text(a), b"continue"))
+}
+
+/// The cells of the layout grid, row by row: a cell, or `2^63 + i` for the same object as entry `i`.
+pub fn Tree.cells(t: Tree, tbl: u32, mut o: Vec<u64>) -> bool {
+    let grid = t.child(tbl, TBLGRID)
+    if grid == 0 { return false }
+    let cols: u64 = 0
+    let c = t.at(grid).first
+    while c != 0 {
+        if t.code(c) == GRIDCOL { cols += 1 }
+        c = t.at(c).next
+    }
+    let tr = t.at(tbl).first
+    while tr != 0 {
+        if t.code(tr) == TR {
+            let tc = t.at(tr).first
+            while tc != 0 {
+                if t.code(tc) == TC {
+                    let (n, goes_on) = t.span(tc)
+                    if n == 0 { return false }
+                    for i in 0..n {
+                        let len = o.len()
+                        if goes_on {
+                            if cols == 0 || cols > len { return false }
+                            o.push(same(o, len - cols))
+                        } else if i > 0 { o.push(same(o, len - 1)) }
+                        else { o.push(t.ref_of(tc)) }
+                    }
+                }
+                tc = t.at(tc).next
+            }
+        }
+        tr = t.at(tr).next
+    }
+    true
+}
+
+fn same(o: Vec<u64>, i: u64) -> u64 { if o[i] >> 63 == 1 { o[i] } else { (1u64 << 63) | i } }
+
+fn Tree.grid_before(t: Tree, tr: u32) -> Option<u64> {
+    let pr = t.child(tr, TRPR)
+    if pr == 0 { return .Some(0) }
+    let g = t.child(pr, GRIDBEFORE)
+    if g == 0 { return .Some(0) }
+    let a = t.w_attr(VAL, g)
+    if a == 0 { return .None }
+    let s = t.attr_text(a)
+    let n = small(s)
+    if n == 0 && !std.bytes.eq(s, b"0") { return .None }
+    .Some(n)
+}
+
+/// The cells of one row, as `cells` gives them. A continued cell stands for the one it continues.
+pub fn Tree.row_cells(t: Tree, tr: u32, mut o: Vec<u64>) -> bool {
+    let .Some(offset) = t.grid_before(tr) else { return false }
+    let tc = t.at(tr).first
+    while tc != 0 {
+        if t.code(tc) == TC {
+            let (n, goes_on) = t.span(tc)
+            if n == 0 { return false }
+            let from = tc
+            let span = n
+            let row = tr
+            let up = goes_on
+            while up {
+                // The cell that starts at the same place in the row above.
+                row = t.at(row).prev
+                while row != 0 && t.code(row) != TR { row = t.at(row).prev }
+                if row == 0 { return false }
+                let .Some(b) = t.grid_before(row) else { return false }
+                let c = t.at(row).first
+                let hit: u32 = 0
+                while c != 0 {
+                    if t.code(c) == TC {
+                        let (m, more) = t.span(c)
+                        if m == 0 { return false }
+                        if b > offset { break }
+                        if b == offset {
+                            hit = c
+                            span = m
+                            up = more
+                            break
+                        }
+                        b += m
+                    }
+                    c = t.at(c).next
+                }
+                if hit == 0 { return false }
+                from = hit
+            }
+            let first = o.len()
+            o.push(t.ref_of(from))
+            for _ in 1..span { o.push((1u64 << 63) | first) }
+            offset += n
+        }
+        tc = t.at(tc).next
+    }
+    true
+}
+
+/// Builds the rows and cells of a new table under `tbl`, which has its properties and grid already.
+pub fn Tree.fill_table(mut t: Tree, tbl: u32, rows: u64, cols: u64, width: [u8]) {
+    let grid = t.make(tbl, b"w:tblGrid")
+    let w = t.qname(b"w:w").name
+    let ty = t.qname(b"w:type").name
+    for _ in 0..cols {
+        let g = t.make(grid, b"w:gridCol")
+        t.set_attr(g, w, W_URI - 1, width)
+    }
+    for _ in 0..rows {
+        let tr = t.make(tbl, b"w:tr")
+        for _ in 0..cols {
+            let tc = t.make(tr, b"w:tc")
+            let pr = t.make(tc, b"w:tcPr")
+            let tw = t.make(pr, b"w:tcW")
+            t.set_attr(tw, ty, W_URI - 1, b"dxa")
+            t.set_attr(tw, w, W_URI - 1, width)
+            let _ = t.make(tc, b"w:p")
+        }
+    }
+}
+
+// Sections
+
+/// The paragraphs and tables of the section that `sect` ends. False if it is not a section of the document.
+pub fn Tree.section(t: Tree, sect: u32, mut o: Vec<u64>) -> bool {
+    let top = t.top_of(sect)
+    let end = t.section_end(sect)
+    if end == 0 { return false }
+    let body = t.at(end).parent
+    if body == 0 || t.code(body) != BODY || t.at(body).parent != top { return false }
+    let inside = t.code(end) == P
+    let k = if inside { end } else { t.at(end).prev }
+    let from: u32 = 0
+    // Back to what ends the section before.
+    while k != 0 {
+        if t.code(k) == SECTPR { break }
+        if t.code(k) == P && !(inside && k == end) {
+            let pr = t.child(k, PPR)
+            if pr != 0 && t.child(pr, SECTPR) != 0 { break }
+        }
+        from = k
+        k = t.at(k).prev
+    }
+    k = from
+    while k != 0 && (inside || k != end) {
+        let c = t.code(k)
+        if c == P || c == TBL { o.push(t.ref_of(k)) }
+        if k == end { break }
+        k = t.at(k).next
+    }
+    true
+}
+
+/// The child of the body that holds a `w:sectPr`: its paragraph, or itself.
+fn Tree.section_end(t: Tree, sect: u32) -> u32 {
+    let p = t.at(sect).parent
+    if p == 0 { return 0 }
+    if t.code(p) == BODY { return sect }
+    if t.code(p) != PPR { return 0 }
+    let q = t.at(p).parent
+    if q != 0 && t.code(q) == P { q } else { 0 }
+}
+
+// Lookups
+
+/// The first `child` of `id` whose attribute (its own, or that of its first `sub` that has the value) is `value`.
+pub fn Tree.lookup_child(t: Tree, id: u32, child: [u8], sub: [u8], attr: [u8], value: [u8]) -> u32 {
+    let cn = t.find_qname(child)
+    let an = t.find_qname(attr)
+    let sn = if sub.len() == 0 { 0 } else { t.find_qname(sub) }
+    if cn == 0 || an == 0 || (sub.len() > 0 && sn == 0) { return 0 }
+    let c = t.at(id).first
+    while c != 0 {
+        let n = t.at(c)
+        if n.name == cn && n.kind == ELEM {
+            if sn == 0 {
+                let a = t.get_attr(c, an)
+                if a != 0 && std.bytes.eq(t.attr_text(a), value) { return c }
+            } else {
+                let d = n.first
+                while d != 0 {
+                    let m = t.at(d)
+                    if m.name == sn && m.kind == ELEM {
+                        let a = t.get_attr(d, an)
+                        if a != 0 && std.bytes.eq(t.attr_text(a), value) { return c }
+                    }
+                    d = m.next
+                }
+            }
+        }
+        c = n.next
+    }
+    0
+}
+
+/// The highest value of attributes called `id` that is all digits, plus one.
+pub fn Tree.next_id(t: Tree, top: u32) -> u64 {
+    let name = t.find_qname(b"id")
+    let best: u64 = 0
+    if name == 0 { return 1 }
+    let k = top
+    while k != 0 {
+        let a = t.get_attr(k, name)
+        if a != 0 {
+            let v: u64 = 0
+            let s = t.attr_text(a)
+            let ok = s.len() > 0 && s.len() < 19
+            for c in s { if c < '0' || c > '9' { ok = false } else if ok { v = v * 10 + (c - '0').to_u64() } }
+            if ok && v > best { best = v }
+            if s.len() >= 19 || !ascii(s) { return 0 }
+        }
+        k = t.after(k, top)
+    }
+    best + 1
+}
+
+fn ascii(s: [u8]) -> bool {
+    for c in s { if c >= 0x80 { return false } }
+    true
+}
+
+// Moving between trees
+
+/// Copies a subtree of another tree into this one, loose. `pairs` gets `old << 32 | new` for every node.
+pub fn Tree.take_from(mut t: Tree, s: Tree, top: u32, mut pairs: Vec<u64>) -> u32 {
+    let map = Vec.filled<u32>(s.soff.len(), 0)
+    let k = top
+    let first: u32 = 0
+    let ids: Vec<u32> = []
+    let depth_new: u32 = 0
+    while k != 0 {
+        let n = s.at(k)
+        let old = s.names[n.name.to_u64()]
+        let uri = t.moved(s, mut map, old.uri)
+        let local = t.moved(s, mut map, old.local)
+        let name = if n.name == 0 { 0u32 } else { t.name(uri, local) }
+        let pfx = t.moved(s, mut map, n.pfx)
+        let id = t.add_node(n.kind, name, pfx)
+        if n.text != 0 {
+            t.nodes[id.to_u64()].text = t.store(s.bytes(n.text, n.text_len))
+            t.nodes[id.to_u64()].text_len = n.text_len
+        }
+        if n.tail != 0 {
+            t.nodes[id.to_u64()].tail = t.store(s.bytes(n.tail, n.tail_len))
+            t.nodes[id.to_u64()].tail_len = n.tail_len
+        }
+        let a = n.attr
+        let last: u32 = 0
+        while a != 0 {
+            let x = s.attrs[a.to_u64()]
+            let y = s.names[x.name.to_u64()]
+            let au = t.moved(s, mut map, y.uri)
+            let al = t.moved(s, mut map, y.local)
+            let an = t.name(au, al)
+            let ap = t.moved(s, mut map, x.pfx)
+            let off = t.store(s.bytes(x.off, x.len))
+            let new = t.attrs.len().to_u32()
+            t.attrs.push(Attr { name: an, pfx: ap, off, len: x.len, next: 0 })
+            if last == 0 { t.nodes[id.to_u64()].attr = new } else { t.attrs[last.to_u64()].next = new }
+            last = new
+            a = x.next
+        }
+        let d = n.ns
+        while d != 0 {
+            let x = s.nss[d.to_u64()]
+            let dp = t.moved(s, mut map, x.pfx)
+            let du = t.moved(s, mut map, x.uri)
+            t.declare(id, dp, du)
+            d = x.next
+        }
+        pairs.push((k.to_u64() << 32) | id.to_u64())
+        if first == 0 { first = id } else { t.link(depth_new, 0, id) }
+        if n.first != 0 {
+            depth_new = id
+            k = n.first
+            continue
+        }
+        while k != top && s.at(k).next == 0 {
+            k = s.at(k).parent
+            if k != top { depth_new = t.at(depth_new).parent }
+        }
+        k = if k == top { 0 } else { s.at(k).next }
+    }
+    first
+}
+
+fn Tree.moved(mut t: Tree, s: Tree, mut map: Vec<u32>, id: u32) -> u32 {
+    if id == 0 { return 0 }
+    let hit = map[id.to_u64()]
+    if hit != 0 { return hit }
+    let new = t.intern(s.string(id))
+    map[id.to_u64()] = new
+    new
+}

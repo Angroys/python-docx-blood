@@ -1,0 +1,488 @@
+/// The functions Python calls. A tree lives behind a handle; nodes cross as `kind << 56 | name << 32 | index`.
+namespace dx
+
+extern service Py {
+    @indirect fn text(fp: u64, @ptr p: [u8], n: u64) -> u64;
+    @indirect fn incref(fp: u64, o: u64);
+}
+
+fn py_str(a: Api, s: [u8]) -> u64 needs { Py } { Py.text(a.str_new, s, s.len()) }
+fn py_bytes(a: Api, s: [u8]) -> u64 needs { Py } { Py.text(a.bytes_new, s, s.len()) }
+fn py_none(a: Api) -> u64 needs { Py } {
+    Py.incref(a.incref, a.none)
+    a.none
+}
+
+const GONE: u64 = 0xffff_ffff_ffff_ffff
+
+@export("dx_new")
+pub fn dx_new() -> u64 { std.hot.box_new_shared<Tree>(Tree.new()) }
+
+@export("dx_free")
+pub fn dx_free(h: u64) -> u32 { if std.hot.try_box_drop<Tree>(h) { 1 } else { 0 } }
+
+/// Parses `src` into an empty tree. Returns the root, or 0 with a message for `dx_error`.
+@export("dx_parse")
+pub fn dx_parse(h: u64, src: [u8], keep_blanks: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        match try t.parse(src, keep_blanks == 1) {
+            .Ok(_) => t.ref_of(t.root)
+            .Err(f) => {
+                // The heap starts with the source; values with references are after it.
+                t.err = message(if f.bad is .Uri { t.heap.view_of() } else { src }, f)
+                0
+            }
+        }
+    } ?? GONE
+}
+
+@export("dx_error")
+pub fn dx_error(a: Api, h: u64) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t => o.push_bytes(t.err); 0 } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_str(a, r, o) } }
+}
+
+fn give_str(a: Api, r: u64, o: Vec<u8>) -> u64 needs { Py } { if r == GONE { 0 } else { py_str(a, o) } }
+fn give_bytes(a: Api, r: u64, o: Vec<u8>) -> u64 needs { Py } { if r == GONE { 0 } else { py_bytes(a, o) } }
+
+@export("dx_write")
+pub fn dx_write(a: Api, h: u64, id: u32, pretty: u32, tail: u32, as_bytes: u32) -> u64 {
+    let o: Vec<u8> = []
+    if as_bytes == 1 { o.push_str("<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n") }
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.write(mut o, id, pretty == 1, tail == 1); 0 } ?? GONE
+    provide { std.Unsafe } { provide { Py } { if as_bytes == 1 { give_bytes(a, r, o) } else { give_str(a, r, o) } } }
+}
+
+/// Evaluates an XPath expression. The result starts with a type letter; `E` is an error with its number.
+@export("dx_xpath")
+pub fn dx_xpath(a: Api, h: u64, id: u32, src: [u8], ns: [u8]) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        match try t.xpath(id, src, ns) {
+            .Ok(v) => { o = t.give(v) }
+            .Err(e) => {
+                o.push('E')
+                o.push(match e { .Syntax => '0', .Prefix => '1', .Function => '2', .Arity => '3', .Type => '4', .Variable => '5', .Deep => '6', .Predicate => '7' })
+            }
+        }
+        0
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_bytes(a, r, o) } }
+}
+
+/// An opaque result, then the `None` or string it stands for in Python.
+fn give_opt(a: Api, r: u64, o: Vec<u8>) -> u64 needs { Py } { if r == GONE { 0 } else if r == 1 { py_str(a, o) } else { py_none(a) } }
+
+fn refs(v: Vec<u64>) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity_u8(v.len() * 8)
+    for x in v { put_u64(mut o, x) }
+    o
+}
+
+/// A neighbour: 0 parent, 1 first, 2 last, 3 next, 4 previous, 5 the top of its tree.
+@export("dx_rel")
+pub fn dx_rel(h: u64, id: u32, which: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let n = t.at(id)
+        t.ref_of(match which { 0 => n.parent, 1 => n.first, 2 => n.last, 3 => n.next, 4 => n.prev, _ => t.top_of(id) })
+    } ?? GONE
+}
+
+/// The children, or those with one name.
+@export("dx_kids")
+pub fn dx_kids(a: Api, h: u64, id: u32, name: [u8]) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let want = if name.len() == 0 { 0u32 } else { t.find_qname(name) }
+        if want != 0 || name.len() == 0 {
+            let c = t.at(id).first
+            while c != 0 {
+                let n = t.at(c)
+                if want == 0 || (n.name == want && n.kind == ELEM) { put_u64(mut o, t.ref_of(c)) }
+                c = n.next
+            }
+        }
+        0
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_bytes(a, r, o) } }
+}
+
+/// Every node of a subtree in document order.
+@export("dx_all")
+pub fn dx_all(a: Api, h: u64, id: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let k = id
+        while k != 0 {
+            put_u64(mut o, t.ref_of(k))
+            k = t.after(k, id)
+        }
+        0
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_bytes(a, r, o) } }
+}
+
+/// The first child that has the first of the names that there is one for.
+@export("dx_first")
+pub fn dx_first(h: u64, id: u32, names: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.ref_of(t.first_of(id, names)) } ?? GONE
+}
+
+/// A loose element. `ns` is `prefix 0 uri 0` pairs to declare on it.
+@export("dx_loose")
+pub fn dx_loose(h: u64, name: [u8], ns: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let q = t.qname(name)
+        let id = t.add_node(ELEM, q.name, 0)
+        let i: u64 = 0
+        while i < ns.len() {
+            let a = std.bytes.find_byte(ns, i, ns.len(), 0)
+            let b = std.bytes.find_byte(ns, a + 1, ns.len(), 0)
+            let p = t.intern(ns[i..a])
+            let u = t.intern(ns[a + 1..b])
+            if p != XML_PFX { t.declare(id, p, u) }
+            i = b + 1
+        }
+        t.give_prefix(id, q)
+        t.ref_of(id)
+    } ?? GONE
+}
+
+/// Adds a new child where the schema wants it.
+@export("dx_make")
+pub fn dx_make(h: u64, parent: u32, name: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => let c = t.make(parent, name); t.ref_of(c) } ?? GONE
+}
+
+/// Moves an element of this tree: 0 where the schema wants it in `at`, 1 last in `at`, 2 before `at`, 3 after `at`.
+/// 0 if it would end up inside itself.
+@export("dx_put")
+pub fn dx_put(h: u64, at: u32, id: u32, how: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        if at == id && how >= 2 { return 1 }
+        if t.inside(at, id) { return 0 }
+        let parent = if how >= 2 { t.at(at).parent } else { at }
+        if parent == 0 {
+            if !t.link_free(at, id, how == 2) { return 0 }
+            t.settle(id, true)
+            return 1
+        }
+        t.unlink(id)
+        if how == 0 { t.place(at, id) }
+        else if how == 1 { t.link(at, 0, id) }
+        else if how == 2 { t.link(parent, at, id) }
+        else { t.link(parent, t.at(at).next, id) }
+        t.settle(id, true)
+        1
+    } ?? GONE
+}
+
+@export("dx_unlink")
+pub fn dx_unlink(h: u64, id: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        t.unlink(id)
+        t.settle(id, true)
+        1
+    } ?? GONE
+}
+
+/// Removes all children with a name.
+@export("dx_drop")
+pub fn dx_drop(h: u64, id: u32, name: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let n = t.find_qname(name)
+        if n != 0 {
+            let c = t.at(id).first
+            while c != 0 {
+                let x = t.at(c)
+                if x.name == n && x.kind == ELEM {
+                    t.unlink(c)
+                    t.settle(c, true)
+                }
+                c = x.next
+            }
+        }
+        1
+    } ?? GONE
+}
+
+/// Removes the child elements, all but those named `keep`.
+@export("dx_clear")
+pub fn dx_clear(h: u64, id: u32, keep: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let k = t.find_qname(keep)
+        let c = t.at(id).first
+        while c != 0 {
+            let x = t.at(c)
+            if x.kind == ELEM && x.name != k {
+                t.unlink(c)
+                t.settle(c, true)
+            }
+            c = x.next
+        }
+        1
+    } ?? GONE
+}
+
+/// Copies a subtree of the tree `from` into this one. Gives `old << 32 | new` for every node, the top first.
+@export("dx_take")
+pub fn dx_take(a: Api, h: u64, from: u64, id: u32) -> u64 {
+    let v: Vec<u64> = []
+    let r = if h == from { GONE } else {
+        std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+            std.hot.try_with_box_mut<Tree, u64>(from) { mut s => let c = t.take_from(s, id, mut v); t.settle(c, false); 0 } ?? GONE
+        } ?? GONE
+    }
+    provide { std.Unsafe } { provide { Py } { give_bytes(a, r, refs(v)) } }
+}
+
+/// 0 the text, 1 the tail, 2 the prefix.
+@export("dx_text")
+pub fn dx_text(a: Api, h: u64, id: u32, which: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let n = t.at(id)
+        if which == 2 {
+            o.push_bytes(t.string(n.pfx))
+            return if n.pfx == 0 { 0 } else { 1 }
+        }
+        let off = if which == 0 { n.text } else { n.tail }
+        o.push_bytes(t.bytes(off, if which == 0 { n.text_len } else { n.tail_len }))
+        if off == 0 { 0 } else { 1 }
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_opt(a, r, o) } }
+}
+
+/// Sets the text or the tail; `none` takes it away. 0 if the text cannot be in XML.
+@export("dx_set_text")
+pub fn dx_set_text(h: u64, id: u32, which: u32, s: [u8], none: u32) -> u64 {
+    if none == 0 && !all_chars(s) { return 0 }
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let off = if none == 1 { 0u32 } else { t.store(s) }
+        let len = if none == 1 { 0u32 } else { s.len().to_u32() }
+        if which == 0 {
+            t.nodes[id.to_u64()].text = off
+            t.nodes[id.to_u64()].text_len = len
+        } else {
+            t.nodes[id.to_u64()].tail = off
+            t.nodes[id.to_u64()].tail_len = len
+        }
+        1
+    } ?? GONE
+}
+
+/// An attribute at the end of a path of children. `r` is 0 without the element, 2 without the attribute.
+@export("dx_get")
+pub fn dx_get(a: Api, h: u64, id: u32, path: [u8], name: [u8]) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let e = t.walk(id, path, false)
+        if e == 0 { return 0 }
+        let x = t.get_attr(e, t.find_qname(name))
+        if x == 0 { return if path.len() == 0 { 0 } else { 2 } }
+        o.push_bytes(t.attr_text(x))
+        1
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { if r == 2 { py_bytes(a, o) } else { give_opt(a, r, o) } } }
+}
+
+/// Sets an attribute at the end of a path, adding the elements that are missing. 0 if XML has no place for the text.
+@export("dx_set")
+pub fn dx_set(h: u64, id: u32, path: [u8], name: [u8], value: [u8]) -> u64 {
+    if !all_chars(value) { return 0 }
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let e = t.walk(id, path, true)
+        let q = t.qname(name)
+        t.set_attr(e, q.name, q.pfx, value)
+        1
+    } ?? GONE
+}
+
+/// Deletes an attribute at the end of a path; 0 if it was not there.
+@export("dx_del")
+pub fn dx_del(h: u64, id: u32, path: [u8], name: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let e = t.walk(id, path, false)
+        let n = t.find_qname(name)
+        if e != 0 && n != 0 && t.del_attr(e, n) { 1 } else { 0 }
+    } ?? GONE
+}
+
+/// The element at the end of a path; `make` adds what is missing.
+@export("dx_walk")
+pub fn dx_walk(h: u64, id: u32, path: [u8], make: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => let e = t.walk(id, path, make == 1); t.ref_of(e) } ?? GONE
+}
+
+/// The attributes as `name 0 value 0`.
+@export("dx_attrs")
+pub fn dx_attrs(a: Api, h: u64, id: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let x = t.at(id).attr
+        while x != 0 {
+            t.clark(mut o, t.attrs[x.to_u64()].name)
+            o.push(0)
+            o.push_bytes(t.attr_text(x))
+            o.push(0)
+            x = t.attrs[x.to_u64()].next
+        }
+        1
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_opt(a, r, o) } }
+}
+
+/// The namespaces in scope as `prefix 0 uri 0`, nearest first.
+@export("dx_nsmap")
+pub fn dx_nsmap(a: Api, h: u64, id: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let k = id
+        while k != 0 {
+            let d = t.at(k).ns
+            while d != 0 {
+                let x = t.nss[d.to_u64()]
+                o.push_bytes(t.string(x.pfx))
+                o.push(0)
+                o.push_bytes(t.string(x.uri))
+                o.push(0)
+                d = x.next
+            }
+            k = t.at(k).parent
+        }
+        1
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_opt(a, r, o) } }
+}
+
+/// The `{uri}local` form of a name number.
+@export("dx_name")
+pub fn dx_name(a: Api, h: u64, name: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.clark(mut o, name); 1 } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_opt(a, r, o) } }
+}
+
+/// The text of a run (0), paragraph (1), hyperlink (2) or cell (3).
+@export("dx_words")
+pub fn dx_words(a: Api, h: u64, id: u32, what: u32) -> u64 {
+    let o: Vec<u8> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        if what == 0 { t.run_text(mut o, id) } else if what == 3 { t.cell_text(mut o, id) } else { t.para_text(mut o, id, what == 1) }
+        1
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { give_opt(a, r, o) } }
+}
+
+/// Replaces what a run holds with text. 0 if the text has a character that XML cannot hold.
+@export("dx_run_text")
+pub fn dx_run_text(h: u64, id: u32, s: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        t.clear(id, RPR)
+        if t.add_run_text(id, s) { 1 } else { 0 }
+    } ?? GONE
+}
+
+/// The cells of a table (0) or of a row (1), or the blocks of a section (2). `None` if Python has to look.
+@export("dx_list")
+pub fn dx_list(a: Api, h: u64, id: u32, what: u32) -> u64 {
+    let v: Vec<u64> = []
+    let r = std.hot.try_with_box_mut<Tree, u64>(h) { mut t =>
+        let ok = if what == 0 { t.cells(id, mut v) } else if what == 1 { t.row_cells(id, mut v) } else { t.section(id, mut v) }
+        if ok { 1 } else { 0 }
+    } ?? GONE
+    provide { std.Unsafe } { provide { Py } { if r == 1 { py_bytes(a, refs(v)) } else { give_opt(a, r, []) } } }
+}
+
+@export("dx_fill_table")
+pub fn dx_fill_table(h: u64, tbl: u32, rows: u64, cols: u64, width: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.fill_table(tbl, rows, cols, width); 1 } ?? GONE
+}
+
+/// The first `child` whose attribute, or that of its `sub` child, has the value. `spec` is `child sub attr`.
+@export("dx_lookup")
+pub fn dx_lookup(h: u64, id: u32, child: [u8], sub: [u8], attr: [u8], value: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.ref_of(t.lookup_child(id, child, sub, attr, value)) } ?? GONE
+}
+
+/// One more than the highest `id` in the tree; 0 if Python has to look.
+@export("dx_next_id")
+pub fn dx_next_id(h: u64, id: u32) -> u64 {
+    std.hot.try_with_box_mut<Tree, u64>(h) { mut t => t.next_id(t.top_of(id)) } ?? GONE
+}
+
+/// The order of children the library follows, one parent per line.
+@export("dx_sequences")
+pub fn dx_sequences(a: Api) -> u64 {
+    let o: Vec<u8> = []
+    for s in SEQUENCES {
+        o.push_str(s)
+        o.push('\n')
+    }
+    provide { std.Unsafe } { provide { Py } { py_str(a, o) } }
+}
+
+/// The entries of a zip as seven numbers each, or `None` if `zipfile` has to look.
+@export("dx_zip_list")
+pub fn dx_zip_list(a: Api, s: [u8]) -> u64 {
+    let r: u64 = 0
+    let o: Vec<u8> = []
+    if zip_entries(s) is .Some(v) {
+        r = 1
+        for x in v { for n in [x.from, x.name, x.name_len, x.size, x.full, x.crc.to_u64(), x.method.to_u64()] { put_u64(mut o, n) } }
+    }
+    provide { std.Unsafe } { provide { Py } { if r == 1 { py_bytes(a, o) } else { py_none(a) } } }
+}
+
+/// The data of an entry, or `None` if it is damaged.
+@export("dx_zip_read")
+pub fn dx_zip_read(a: Api, s: [u8], from: u64, size: u64, full: u64, crc: u32, method: u32) -> u64 {
+    if from <= s.len() && size <= s.len() - from {
+        if zip_data(s, Entry { from, name: 0, name_len: 0, size, full, crc, method }) is .Some(v) {
+            return provide { std.Unsafe } { provide { Py } { py_bytes(a, v) } }
+        }
+    }
+    provide { std.Unsafe } { provide { Py } { py_none(a) } }
+}
+
+@export("dx_zip_new")
+pub fn dx_zip_new() -> u64 {
+    std.hot.box_new_shared<Writer>(Writer { out: [], dir: [], scratch: std.compress.deflate.CompressScratch.new() })
+}
+
+@export("dx_zip_add")
+pub fn dx_zip_add(h: u64, name: [u8], data: [u8], stamp: u64) -> u64 {
+    std.hot.try_with_box_mut<Writer, u64>(h) { mut w => w.add(name, data, stamp); 1 } ?? GONE
+}
+
+/// Ends the archive, gives it, and frees the writer.
+@export("dx_zip_end")
+pub fn dx_zip_end(a: Api, h: u64) -> u64 {
+    let r = std.hot.try_with_box_mut<Writer, u64>(h) { mut w =>
+        w.finish()
+        provide { std.Unsafe } { provide { Py } { py_bytes(a, w.out) } }
+    } ?? 0
+    let _ = std.hot.try_box_drop<Writer>(h)
+    r
+}
+
+/// Reads an image header into `out`: kind, width, height and resolution. Returns 0, or the number of the error.
+@export("dx_image")
+pub fn dx_image(s: [u8], mut out: [u64]) -> u32 {
+    if out.len() < 5 { return 99 }
+    match try picture(s) {
+        .Ok(p) => {
+            out[0] = p.kind
+            out[1] = p.w
+            out[2] = p.h
+            out[3] = p.dx
+            out[4] = p.dy
+            0
+        }
+        .Err(e) => match e {
+            .Unknown => 1, .Short => 2, .NoHeader => 3, .Ended => 4, .NoApp0 => 5, .NoApp1 => 6, .NoFrame => 7, .Struct => 8,
+            .Type => 9, .Text => 10, .Zero => 11
+        }
+    }
+}
