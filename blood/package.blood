@@ -1,0 +1,6 @@
+/// The core of python-docx-blood: XML documents, XPath, WordprocessingML reading, packages and image headers.
+Package {
+    name: "dx"
+    caps: []
+    ffi: Ffi { symbols: ["dx_*", "@indirect"] }
+}

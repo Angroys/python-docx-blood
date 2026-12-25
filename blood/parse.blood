@@ -1,0 +1,806 @@
+/// The XML parser. It accepts and refuses what libxml2 does, drops blank text between elements like lxml's
+/// `remove_blank_text`, and keeps entity references that a DTD declares as nodes.
+namespace dx
+
+@derive(Copy, Eq)
+pub enum Bad {
+    Empty
+    NoStart
+    Extra
+    Mismatch
+    Unfinished
+    BadChar
+    BadTag
+    BadAttr
+    BadAttrName
+    NoEnd
+    NoSemi
+    BadNum
+    NoValue
+    NoQuote
+    Less
+    Twice
+    BadRef
+    Undefined
+    Comment
+    Pi
+    CData
+    CDataEnd
+    Doctype
+    Prefix
+    Utf8
+    Decl
+    Deep
+    Custom
+    Big
+    Uri
+    LongText
+    LongValue
+    LongData
+    LongComment
+}
+
+@derive(Copy)
+pub struct Fault { bad: Bad, at: u64, from: u64 = 0, len: u64 = 0, open: u64 = 0, open_len: u64 = 0 }
+
+// Byte classes in text: 1 ends it, 2 is a reference, 3 a carriage return, 4 `]`, 5 not allowed, 6 needs a look.
+const CLASS: [u8; 256] = classes()
+
+fn classes() -> [u8; 256] {
+    let c: [u8; 256] = [0u8; 256]
+    for i in 0u64..32 { c[i] = 5 }
+    c[9] = 0
+    c[10] = 0
+    c[13] = 3
+    c['<'] = 1
+    c['&'] = 2
+    c[']'] = 4
+    c[0xef] = 6
+    c
+}
+
+@inline
+fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+fn name_start(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+        || (c >= 0xc0 && c <= 0xd6) || (c >= 0xd8 && c <= 0xf6) || (c >= 0xf8 && c <= 0x2ff) || (c >= 0x370 && c <= 0x37d)
+        || (c >= 0x37f && c <= 0x1fff) || c == 0x200c || c == 0x200d || (c >= 0x2070 && c <= 0x218f)
+        || (c >= 0x2c00 && c <= 0x2fef) || (c >= 0x3001 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfdcf)
+        || (c >= 0xfdf0 && c <= 0xfffd) || (c >= 0x10000 && c <= 0xeffff)
+}
+
+fn name_more(c: u32) -> bool {
+    name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == 0xb7 || (c >= 0x300 && c <= 0x36f) || c == 0x203f || c == 0x2040
+}
+
+fn char_at(s: [u8], i: u64) -> (u32, u64) {
+    let d = std.bytes.decode_utf8_at(s, i) catch { std.Malformed { .. } => return (0, 1) }
+    let c: u32 = d.c
+    (c, d.len)
+}
+
+/// The end of the name at `i`; `i` itself if there is none.
+pub fn name_end(s: [u8], i: u64) -> u64 {
+    let k = i
+    while k < s.len() {
+        let c = s[k]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == ':' || c == '_' { k += 1; continue }
+        if c < 0x80 {
+            if k > i && name_more(c.to_u32()) { k += 1; continue }
+            break
+        }
+        let (c, n) = char_at(s, k)
+        if !(if k == i { name_start(c) } else { name_more(c) }) { break }
+        k += n
+    }
+    k
+}
+
+/// Whether every character may stand in XML text.
+pub fn all_chars(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        let c = s[i]
+        if c < ' ' && c != '\t' && c != '\n' && c != '\r' { return false }
+        if c == 0xef && i + 2 < s.len() && s[i + 1] == 0xbf && s[i + 2] >= 0xbe { return false }
+        // Surrogates.
+        if c == 0xed && i + 1 < s.len() && s[i + 1] >= 0xa0 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+struct Cached { epoch: u32, name: u32, pfx: u32 }
+
+/// `space` is how blank text in it is treated: 0 by the rule in `ignorable`, 1 kept, 2 as 0 but once some text was
+/// kept the rest is too, which is how libxml2 behaves without an `xml:space`.
+@derive(Copy)
+struct Open { from: u64, len: u64, node: u32, space: u32 }
+
+@derive(Copy)
+struct RawAttr { q: u32, off: u32, len: u32, colon: u32 }
+
+struct Parser {
+    at: u64 = 0
+    end: u64
+    epoch: u32 = 1
+    cache: Vec<Cached>
+    open: Vec<Open>
+    raw: Vec<RawAttr>
+    entities: Vec<u32>
+    seen: Vec<u32>
+    seen_name: Vec<u32>
+    has_dtd: bool = false
+    /// The last namespace name that is not a URI. libxml2 goes on after it, so another error comes first.
+    bad_uri: Option<Fault> = .None
+    keep_blanks: bool = false
+}
+
+// The limits of libxml2 without its option for huge files.
+const MAX_DEPTH: u64 = 256
+const MAX_TEXT: u64 = 10_000_000
+
+fn has(t: Tree, p: Parser, s: [u8]) -> bool {
+    p.at + s.len() <= p.end && std.bytes.eq(t.heap.view_of()[p.at..p.at + s.len()], s)
+}
+
+@inline
+fn byte(t: Tree, p: Parser, k: u64) -> u8 { if p.at + k < p.end { t.heap[p.at + k] } else { 0 } }
+
+fn skip_blank(t: Tree, mut p: Parser) -> bool {
+    let s = p.at
+    while p.at < p.end && blank(t.heap[p.at]) { p.at += 1 }
+    p.at > s
+}
+
+fn fault(bad: Bad, p: Parser) -> Fault { Fault { bad, at: p.at } }
+
+/// Parses a whole document into an empty tree. `src` is UTF-8 without a byte order mark.
+pub fn Tree.parse(mut t: Tree, src: [u8], keep_blanks: bool) fails { Fault } {
+    if src.len() == 0 { fail Fault { bad: .Empty, at: 0 } }
+    if src.len() > 4_000_000_000 { fail Fault { bad: .Big, at: 0 } }
+    if !std.bytes.is_valid_utf8(src) {
+        let good = std.bytes.utf8_error_at(src)
+        fail Fault { bad: .Utf8, at: good }
+    }
+    t.heap = Vec.with_capacity_u8(src.len() + 64)
+    t.heap.push_bytes(src)
+    t.nodes.reserve(src.len() / 40 + 8)
+    t.attrs.reserve(src.len() / 80 + 8)
+    let p = Parser { end: src.len(), cache: [], open: [], raw: [], entities: [], seen: [], seen_name: [], keep_blanks: keep_blanks }
+    if has(t, p, b"<?xml") && blank(byte(t, p, 5)) { declaration(t, mut p)? }
+    misc(t, mut p)?
+    if has(t, p, b"<!DOCTYPE") {
+        doctype(mut t, mut p)?
+        misc(t, mut p)?
+    }
+    if p.at >= p.end || t.heap[p.at] != '<' {
+        if p.at >= p.end && p.at == 0 { fail fault(.Empty, p) }
+        fail fault(.NoStart, p)
+    }
+    content(mut t, mut p)?
+    misc(t, mut p)?
+    if p.at < p.end { fail fault(.Extra, p) }
+    if p.bad_uri is .Some(f) { fail f }
+}
+
+fn std.bytes.utf8_error_at(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        i += std.bytes.utf8_step(s, i) catch { std.Malformed { .. } => return i }
+    }
+    i
+}
+
+fn declaration(t: Tree, mut p: Parser) fails { Fault } {
+    p.at += 5
+    let step = 0u64
+    loop {
+        let gap = skip_blank(t, mut p)
+        if has(t, p, b"?>") {
+            if step == 0 { fail fault(.Decl, p) }
+            p.at += 2
+            return
+        }
+        if !gap { fail fault(.Decl, p) }
+        let e = name_end(t.heap.view_of()[..p.end], p.at)
+        let key = t.heap.view_of()[p.at..e]
+        let k: u64 = if std.bytes.eq(key, b"version") { 1 } else if std.bytes.eq(key, b"encoding") { 2 } else if std.bytes.eq(key, b"standalone") { 3 } else { 0 }
+        if k <= step || (step == 0 && k != 1) { fail fault(.Decl, p) }
+        step = k
+        p.at = e
+        let _ = skip_blank(t, mut p)
+        if byte(t, p, 0) != '=' { fail fault(.Decl, p) }
+        p.at += 1
+        let _ = skip_blank(t, mut p)
+        let q = byte(t, p, 0)
+        if q != '"' && q != '\'' { fail fault(.Decl, p) }
+        let z = std.bytes.find_byte(t.heap, p.at + 1, p.end, q)
+        if z >= p.end { fail fault(.Decl, p) }
+        let v = t.heap.view_of()[p.at + 1..z]
+        if k == 2 {
+            if v.len() == 0 || !((v[0] | 32) >= 'a' && (v[0] | 32) <= 'z') { fail fault(.Decl, p) }
+            for c in v { if !(c == '.' || c == '_' || c == '-' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { fail fault(.Decl, p) } }
+        }
+        if k == 1 && !(v.len() >= 3 && v[0] == '1' && v[1] == '.') { fail fault(.Decl, p) }
+        if k == 1 { for c in v[2..] { if c < '0' || c > '9' { fail fault(.Decl, p) } } }
+        if k == 3 && !std.bytes.eq(v, b"yes") && !std.bytes.eq(v, b"no") { fail fault(.Decl, p) }
+        p.at = z + 1
+    }
+}
+
+/// Comments, processing instructions and blanks outside the root. They are checked, not kept.
+fn misc(t: Tree, mut p: Parser) fails { Fault } {
+    loop {
+        let _ = skip_blank(t, mut p)
+        if has(t, p, b"<?") { let _ = pi(t, mut p)? }
+        else if has(t, p, b"<!--") { let _ = comment(t, mut p)? }
+        else { return }
+    }
+}
+
+/// The text span of the comment at the cursor.
+fn comment(t: Tree, mut p: Parser) -> (u64, u64) fails { Fault } {
+    let s = p.at + 4
+    let k = s
+    loop {
+        k = std.bytes.find_byte(t.heap, std.num.min<u64>(k, p.end), p.end, '-')
+        if k + 2 >= p.end { fail fault(.Comment, p) }
+        if t.heap[k + 1] == '-' {
+            if t.heap[k + 2] != '>' { fail fault(.Comment, p) }
+            break
+        }
+        k += 1
+    }
+    if !all_chars(t.heap.view_of()[s..k]) { fail fault(.BadChar, p) }
+    p.at = k + 3
+    if k - s > MAX_TEXT { fail fault(.LongComment, p) }
+    (s, k)
+}
+
+/// The name span and text span of the processing instruction at the cursor.
+fn pi(t: Tree, mut p: Parser) -> (u64, u64, u64, u64) fails { Fault } {
+    let s = p.at + 2
+    let e = name_end(t.heap.view_of()[..p.end], s)
+    if e == s { fail fault(.Pi, p) }
+    let n = t.heap.view_of()[s..e]
+    if n.len() == 3 && (n[0] | 32) == 'x' && (n[1] | 32) == 'm' && (n[2] | 32) == 'l' { fail fault(.Pi, p) }
+    let k = e
+    loop {
+        k = std.bytes.find_byte(t.heap, std.num.min<u64>(k, p.end), p.end, '?')
+        if k + 1 >= p.end { fail fault(.Pi, p) }
+        if t.heap[k + 1] == '>' { break }
+        k += 1
+    }
+    let b = e
+    while b < k && blank(t.heap[b]) { b += 1 }
+    if b == e && e != k { fail fault(.Pi, p) }
+    if !all_chars(t.heap.view_of()[b..k]) { fail fault(.BadChar, p) }
+    p.at = k + 2
+    (s, e, b, k)
+}
+
+/// Reads past a document type. Only the names of general entities are kept.
+fn doctype(mut t: Tree, mut p: Parser) fails { Fault } {
+    p.has_dtd = true
+    p.at += 9
+    if !skip_blank(t, mut p) { fail fault(.Doctype, p) }
+    let e = name_end(t.heap.view_of()[..p.end], p.at)
+    if e == p.at { fail fault(.Doctype, p) }
+    p.at = e
+    let inside = false
+    let inner = false
+    loop {
+        if p.at >= p.end { fail fault(.Doctype, p) }
+        let c = t.heap[p.at]
+        if (c == '"' || c == '\'') && (inner || !inside) {
+            let z = std.bytes.find_byte(t.heap, p.at + 1, p.end, c)
+            if z >= p.end { fail fault(.Doctype, p) }
+            p.at = z + 1
+        } else if c == '[' && !inside { inside = true; p.at += 1 }
+        else if c == ']' && inside && !inner { inside = false; p.at += 1 }
+        else if c == '>' && !inside { p.at += 1; return }
+        else if inside && has(t, p, b"<!--") { let _ = comment(t, mut p)? }
+        else if inside && has(t, p, b"<?") { let _ = pi(t, mut p)? }
+        else if inside && has(t, p, b"<!ENTITY") {
+            p.at += 8
+            if !skip_blank(t, mut p) { fail fault(.Doctype, p) }
+            if byte(t, p, 0) != '%' {
+                let z = name_end(t.heap.view_of()[..p.end], p.at)
+                if z == p.at { fail fault(.Doctype, p) }
+                let n: Vec<u8> = []
+                n.push_bytes(t.heap.view_of()[p.at..z])
+                p.entities.push(t.intern(n))
+                p.at = z
+            } else { p.at += 1 }
+            if !skip_blank(t, mut p) { fail fault(.Doctype, p) }
+            inner = true
+        }
+        else if inside && !inner && (has(t, p, b"<!ELEMENT") || has(t, p, b"<!ATTLIST") || has(t, p, b"<!NOTATION")) {
+            p.at += 9
+            inner = true
+        }
+        else if inside && inner && c == '>' { inner = false; p.at += 1 }
+        else if inside && inner && c != '<' && c >= ' ' { p.at += 1 }
+        else if inside && !inner && c == '%' { p.at = name_end(t.heap.view_of()[..p.end], p.at + 1) + 1 }
+        else if !inside && c != '<' && c > ' ' && name_more(c.to_u32()) { p.at += 1 }
+        else if !skip_blank(t, mut p) { fail fault(.Doctype, p) }
+    }
+}
+
+/// Adds text to the end of an element: to its last child's tail, or to its own text.
+fn add_text(mut t: Tree, node: u32, off: u64, len: u64) {
+    if len == 0 { return }
+    let last = t.at(node).last
+    let k = if last != 0 { last } else { node }
+    let old = if last != 0 { t.at(k).tail } else { t.at(k).text }
+    let old_len = if last != 0 { t.at(k).tail_len } else { t.at(k).text_len }
+    let new = off.to_u32()
+    let new_len = len.to_u32()
+    if old != 0 {
+        if old.to_u64() + old_len.to_u64() == off { new = old }
+        else {
+            if old.to_u64() + old_len.to_u64() != t.heap.len() {
+                let s = t.heap.len()
+                for i in 0u64..old_len.to_u64() {
+                    let b = t.heap[old.to_u64() + i]
+                    t.heap.push(b)
+                }
+                new = s.to_u32()
+            } else { new = old }
+            for i in 0u64..len {
+                let b = t.heap[off + i]
+                t.heap.push(b)
+            }
+        }
+        new_len = old_len + len.to_u32()
+    }
+    if last != 0 {
+        t.nodes[k.to_u64()].tail = new
+        t.nodes[k.to_u64()].tail_len = new_len
+    } else {
+        t.nodes[k.to_u64()].text = new
+        t.nodes[k.to_u64()].text_len = new_len
+    }
+}
+
+/// Reads the reference at `&`: the character, or 0 and the span of an entity name.
+fn reference(t: Tree, mut p: Parser) -> (u32, u64, u64) fails { Fault } {
+    if byte(t, p, 1) == '#' {
+        let hex = byte(t, p, 2) == 'x'
+        let k = p.at + if hex { 3u64 } else { 2u64 }
+        let s = k
+        let v: u32 = 0
+        while k < p.end && t.heap[k] != ';' {
+            let c = t.heap[k]
+            let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+                else if hex && (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 }
+                else { fail Fault { bad: .BadNum, at: k } }
+            if v < 0x110000 { v = v * (if hex { 16 } else { 10 }) + d }
+            k += 1
+        }
+        if k == s || k >= p.end { fail Fault { bad: .BadNum, at: k } }
+        let ok = v == 9 || v == 10 || v == 13 || (v >= 32 && v < 0xd800) || (v >= 0xe000 && v < 0xfffe) || (v >= 0x10000 && v < 0x110000)
+        if !ok { fail Fault { bad: .BadChar, at: k } }
+        p.at = k + 1
+        return (v, 0, 0)
+    }
+    let s = p.at + 1
+    let e = name_end(t.heap.view_of()[..p.end], s)
+    if e == s { fail Fault { bad: .BadRef, at: e } }
+    if e >= p.end || t.heap[e] != ';' { fail Fault { bad: .NoSemi, at: e } }
+    p.at = e + 1
+    let n = t.heap.view_of()[s..e]
+    if std.bytes.eq(n, b"lt") { return ('<', 0, 0) }
+    if std.bytes.eq(n, b"gt") { return ('>', 0, 0) }
+    if std.bytes.eq(n, b"amp") { return ('&', 0, 0) }
+    if std.bytes.eq(n, b"quot") { return ('"', 0, 0) }
+    if std.bytes.eq(n, b"apos") { return ('\'', 0, 0) }
+    (0, s, e)
+}
+
+/// Turns `pfx:local` into a name, with the namespace that is in scope at `node`.
+fn resolve(mut t: Tree, mut p: Parser, q: u32, node: u32, attr: bool) -> QName fails { Fault } {
+    let i = q.to_u64() * 2 + if attr { 1u64 } else { 0u64 }
+    while p.cache.len() <= i { p.cache.push(Cached { epoch: 0, name: 0, pfx: 0 }) }
+    let c = p.cache[i]
+    if c.epoch == p.epoch { return QName { name: c.name, pfx: c.pfx } }
+    let s: Vec<u8> = []
+    s.push_bytes(t.string(q))
+    let colon = std.bytes.find_byte(s, 0, s.len(), ':')
+    let pfx: u32 = 0
+    let uri: u32 = 0
+    let from: u64 = 0
+    if colon < s.len() {
+        if colon == 0 || colon + 1 == s.len() || std.bytes.find_byte(s, colon + 1, s.len(), ':') < s.len() { fail fault(.Prefix, p) }
+        pfx = t.intern(s.view_of()[..colon])
+        from = colon + 1
+        if name_end(s.view_of(), from) == from { fail fault(.Prefix, p) }
+        let .Some(u) = t.uri_of(node, pfx) else { fail fault(.Prefix, p) }
+        uri = u
+    } else if !attr { uri = t.uri_of(node, 0) ?? 0 }
+    let local = t.intern(s.view_of()[from..])
+    let name = t.name(uri, local)
+    p.cache[i] = Cached { epoch: p.epoch, name, pfx }
+    QName { name, pfx }
+}
+
+/// Reads a quoted attribute value into the heap; returns its span.
+fn value(mut t: Tree, mut p: Parser) -> (u64, u64) fails { Fault } {
+    let q = byte(t, p, 0)
+    if q != '"' && q != '\'' { fail fault(.NoQuote, p) }
+    let s = p.at + 1
+    let k = s
+    let plain = true
+    while k < p.end && t.heap[k] != q {
+        let c = t.heap[k]
+        if c == '<' { fail Fault { bad: .Less, at: k } }
+        if c == '&' { plain = false }
+        if c < ' ' {
+            if !blank(c) { fail Fault { bad: .BadChar, at: k } }
+            plain = false
+        }
+        if c == 0xef && k + 2 < p.end && t.heap[k + 1] == 0xbf && t.heap[k + 2] >= 0xbe { fail Fault { bad: .BadChar, at: k } }
+        k += 1
+    }
+    if k >= p.end { fail Fault { bad: .NoQuote, at: k } }
+    if plain {
+        p.at = k + 1
+        return (s, k - s)
+    }
+    let o = t.heap.len()
+    let end = k
+    p.at = s
+    while p.at < end {
+        let c = t.heap[p.at]
+        if c == '&' {
+            let (cp, _, _) = reference(t, mut p)?
+            if cp == 0 { fail fault(if p.has_dtd { .Custom } else { .Undefined }, p) }
+            let _ = t.heap.push_scalar(cp)
+        } else {
+            if c == '\r' && byte(t, p, 1) == '\n' { p.at += 1 }
+            t.heap.push(if c < ' ' { ' ' } else { c })
+            p.at += 1
+        }
+    }
+    p.at = end + 1
+    (o, t.heap.len() - o)
+}
+
+/// Reads the start tag at the cursor and links the element into `parent`. Returns it, and whether it stays open.
+fn start(mut t: Tree, mut p: Parser, parent: u32) -> (u32, bool) fails { Fault } {
+    let s = p.at + 1
+    let e = name_end(t.heap.view_of()[..p.end], s)
+    if e == s { fail Fault { bad: .BadTag, at: s } }
+    let q = intern_span(mut t, s, e)
+    p.at = e
+    p.raw.clear()
+    let node = t.add_node(ELEM, 0, 0)
+    if parent != 0 { t.link(parent, 0, node) } else { t.root = node }
+    let decls = false
+    let closed = false
+    loop {
+        let gap = skip_blank(t, mut p)
+        let c = byte(t, p, 0)
+        if c == '>' { p.at += 1; break }
+        if c == '/' && byte(t, p, 1) == '>' { p.at += 2; closed = true; break }
+        let a = p.at
+        let z = name_end(t.heap.view_of()[..p.end], a)
+        if !gap { fail Fault { bad: .BadAttr, at: p.at } }
+        if z == a { fail Fault { bad: .BadAttrName, at: p.at } }
+        p.at = z
+        let _ = skip_blank(t, mut p)
+        if byte(t, p, 0) != '=' { fail Fault { bad: .NoValue, at: p.at, from: a, len: z - a } }
+        p.at += 1
+        let _ = skip_blank(t, mut p)
+        let aq = intern_span(mut t, a, z)
+        let (off, len) = value(mut t, mut p)?
+        if len >= MAX_TEXT - 1 { fail fault(.LongValue, p) }
+        while p.seen.len() <= aq { p.seen.push(0) }
+        if p.seen[aq.to_u64()] == node { fail Fault { bad: .Twice, at: p.at, from: a, len: z - a } }
+        p.seen[aq.to_u64()] = node
+        let ns = z - a >= 5 && std.bytes.eq(t.heap.view_of()[a..a + 5], b"xmlns") && (z - a == 5 || t.heap[a + 5] == ':')
+        if ns {
+            if !decls { decls = true; p.epoch += 1 }
+            let pfx = if z - a == 5 { 0u32 } else { intern_span(mut t, a + 6, z) }
+            let uri = intern_span(mut t, off, off + len)
+            if (z - a > 5 && (z - a == 6 || len == 0 || std.bytes.find_byte(t.heap, a + 6, z, ':') < z)) || (pfx == XML_PFX) != (uri == XML_URI) { fail Fault { bad: .Prefix, at: p.at } }
+            if pfx != XML_PFX { t.declare(node, pfx, uri) }
+            if !is_uri(t.string(uri)) { p.bad_uri = .Some(Fault { bad: .Uri, at: p.at, from: a, len: z - a, open: off, open_len: len }) }
+        }
+        p.raw.push(RawAttr { q: aq, off: off.to_u32(), len: len.to_u32(), colon: if ns { 1 } else { 0 } })
+    }
+    let n = resolve(mut t, mut p, q, node, false)?
+    t.nodes[node.to_u64()].name = n.name
+    t.nodes[node.to_u64()].pfx = n.pfx
+    let last: u32 = 0
+    for i in 0..p.raw.len() {
+        let r = p.raw[i]
+        if r.colon == 1 { continue }
+        let x = resolve(mut t, mut p, r.q, node, true)?
+        if x.pfx != 0 {
+            // Two prefixes can stand for one namespace.
+            while p.seen_name.len() <= x.name { p.seen_name.push(0) }
+            if p.seen_name[x.name.to_u64()] == node { fail fault(.Twice, p) }
+            p.seen_name[x.name.to_u64()] = node
+        }
+        let new = t.attrs.len().to_u32()
+        t.attrs.push(Attr { name: x.name, pfx: x.pfx, off: r.off, len: r.len, next: 0 })
+        if last == 0 { t.nodes[node.to_u64()].attr = new } else { t.attrs[last.to_u64()].next = new }
+        last = new
+    }
+    if p.open.len() >= MAX_DEPTH { fail Fault { bad: .Deep, at: if closed { p.at - 2 } else { p.at - 1 } } }
+    if closed {
+        if decls { p.epoch += 1 }
+        return (node, false)
+    }
+    let space: u32 = if p.open.len() == 0 { 2 } else { p.open[p.open.len() - 1].space }
+    if space == 3 { space = 2 }
+    for i in 0..p.raw.len() {
+        let r = p.raw[i]
+        if std.bytes.eq(t.string(r.q), b"xml:space") {
+            let v = t.bytes(r.off, r.len)
+            if std.bytes.eq(v, b"preserve") { space = 1 } else if std.bytes.eq(v, b"default") { space = 0 }
+        }
+    }
+    p.open.push(Open { from: s, len: e - s, node, space })
+    (node, true)
+}
+
+fn intern_span(mut t: Tree, s: u64, e: u64) -> u32 {
+    // The heap and the string table are both parts of the tree, so a new name is copied out first.
+    if t.lookup(t.heap.view_of()[s..e]) is .Some(id) { return id }
+    let v: Vec<u8> = []
+    v.push_bytes(t.heap.view_of()[s..e])
+    t.intern(v)
+}
+
+/// The root element and everything in it.
+fn content(mut t: Tree, mut p: Parser) fails { Fault } {
+    let (root, stays) = start(mut t, mut p, 0)?
+    if !stays { return }
+    let cur = root
+    loop {
+        if p.at >= p.end {
+            let o = p.open[p.open.len() - 1]
+            fail Fault { bad: .Unfinished, at: p.at, open: o.from, open_len: o.len }
+        }
+        let c = t.heap[p.at]
+        if c != '<' {
+            text(mut t, mut p, cur)?
+            continue
+        }
+        let d = byte(t, p, 1)
+        if d == '/' {
+            let o = p.open[p.open.len() - 1]
+            let s = p.at + 2
+            let e = s + o.len
+            let same = e < p.end && std.bytes.eq(t.heap.view_of()[s..e], t.heap.view_of()[o.from..o.from + o.len])
+            let k = e
+            if same { while k < p.end && blank(t.heap[k]) { k += 1 } }
+            if !same || k >= p.end || t.heap[k] != '>' {
+                let z = name_end(t.heap.view_of()[..p.end], s)
+                let y = z
+                while y < p.end && blank(t.heap[y]) { y += 1 }
+                if z == s || y >= p.end || t.heap[y] != '>' { fail Fault { bad: .NoEnd, at: y } }
+                fail Fault { bad: .Mismatch, at: std.num.min<u64>(z + 1, p.end), from: s, len: z - s, open: o.from, open_len: o.len }
+            }
+            p.at = k + 1
+            let _ = p.open.pop() catch { NotFound { .. } => o }
+            if t.at(cur).ns != 0 { p.epoch += 1 }
+            cur = t.at(cur).parent
+            if cur == 0 { return }
+        } else if d == '!' {
+            if has(t, p, b"<!--") {
+                let (s, e) = comment(t, mut p)?
+                let k = t.add_node(COMMENT, 0, 0)
+                let (off, len) = lines(mut t, s, e)
+                t.nodes[k.to_u64()].text = off
+                t.nodes[k.to_u64()].text_len = len
+                t.link(cur, 0, k)
+            } else if has(t, p, b"<![CDATA[") {
+                let s = p.at + 9
+                let k = s
+                loop {
+                    k = std.bytes.find_byte(t.heap, std.num.min<u64>(k, p.end), p.end, ']')
+                    if k + 2 >= p.end { fail fault(.CData, p) }
+                    if t.heap[k + 1] == ']' && t.heap[k + 2] == '>' { break }
+                    k += 1
+                }
+                if !all_chars(t.heap.view_of()[s..k]) { fail fault(.BadChar, p) }
+                if k - s >= MAX_TEXT - 1 { fail fault(.LongData, p) }
+                let (off, len) = lines(mut t, s, k)
+                if len != 0 { add_text(mut t, cur, off.to_u64(), len.to_u64()) }
+                else {
+                    // An empty section still counts as text.
+                    let z = t.at(cur).last
+                    if z != 0 { if t.at(z).tail == 0 { t.nodes[z.to_u64()].tail = off } }
+                    else if t.at(cur).text == 0 { t.nodes[cur.to_u64()].text = off }
+                }
+                p.at = k + 3
+            } else { fail Fault { bad: .BadTag, at: p.at + 1 } }
+        } else if d == '?' {
+            let (ns, ne, s, e) = pi(t, mut p)?
+            let target = intern_span(mut t, ns, ne)
+            let name = t.name(0, target)
+            let k = t.add_node(PI, name, 0)
+            if e > s {
+                let (off, len) = lines(mut t, s, e)
+                t.nodes[k.to_u64()].text = off
+                t.nodes[k.to_u64()].text_len = len
+            }
+            t.link(cur, 0, k)
+        } else {
+            let (node, open) = start(mut t, mut p, cur)?
+            if open { cur = node }
+        }
+    }
+}
+
+/// A span with line ends made `\n`.
+fn lines(mut t: Tree, s: u64, e: u64) -> (u32, u32) {
+    if std.bytes.find_byte(t.heap, s, e, '\r') == e { return (s.to_u32(), (e - s).to_u32()) }
+    let o = t.heap.len()
+    let i = s
+    while i < e {
+        let c = t.heap[i]
+        if c == '\r' {
+            if !(i + 1 < e && t.heap[i + 1] == '\n') { t.heap.push('\n') }
+        } else { t.heap.push(c) }
+        i += 1
+    }
+    (o.to_u32(), (t.heap.len() - o).to_u32())
+}
+
+/// Text and references up to the next tag.
+fn text(mut t: Tree, mut p: Parser, cur: u32) fails { Fault } {
+    let s = p.at
+    let k = s
+    let only_blank = true
+    let returns = false
+    while k < p.end {
+        let c = t.heap[k]
+        let kind = CLASS[c.to_u64()]
+        if kind == 0 {
+            if only_blank && !blank(c) { only_blank = false }
+            k += 1
+            continue
+        }
+        if kind <= 2 { break }
+        if kind == 3 { returns = true }
+        else {
+            only_blank = false
+            if kind == 5 { fail Fault { bad: .BadChar, at: k } }
+            if kind == 4 && k + 2 < p.end && t.heap[k + 1] == ']' && t.heap[k + 2] == '>' { fail Fault { bad: .CDataEnd, at: k } }
+            if kind == 6 && k + 2 < p.end && t.heap[k + 1] == 0xbf && t.heap[k + 2] >= 0xbe { fail Fault { bad: .BadChar, at: k } }
+        }
+        k += 1
+    }
+    p.at = k
+    if k > s {
+        let drop = only_blank && !p.keep_blanks && ignorable(t, p, cur)
+        if !drop {
+            let top = p.open.len() - 1
+            if p.open[top].space == 2 { p.open[top].space = 3 }
+            if returns {
+                let (off, len) = lines(mut t, s, k)
+                add_text(mut t, cur, off.to_u64(), len.to_u64())
+            } else { add_text(mut t, cur, s, k - s) }
+            let z = t.at(cur).last
+            if (if z != 0 { t.at(z).tail_len } else { t.at(cur).text_len }).to_u64() > MAX_TEXT { fail fault(.LongText, p) }
+        }
+    }
+    if p.at >= p.end || t.heap[p.at] != '&' { return }
+    let (cp, ns, ne) = reference(t, mut p)?
+    if cp != 0 {
+        let o = t.heap.len()
+        let n = t.heap.push_scalar(cp)
+        add_text(mut t, cur, o, n)
+        return
+    }
+    let name = intern_span(mut t, ns, ne)
+    if !p.has_dtd || !p.entities.contains(name) { fail Fault { bad: .Undefined, at: p.at, from: ns, len: ne - ns } }
+    let id = t.name(0, name)
+    let node = t.add_node(ENTITY, id, 0)
+    t.link(cur, 0, node)
+}
+
+/// libxml2's rule for blank text that `remove_blank_text` drops.
+fn ignorable(t: Tree, p: Parser, cur: u32) -> bool {
+    if p.at < p.end && t.heap[p.at] != '<' { return false }
+    let space = p.open[p.open.len() - 1].space
+    if space == 1 || space == 3 { return false }
+    let n = t.at(cur)
+    if n.first == 0 && n.text == 0 && byte(t, p, 1) == '/' { return false }
+    // Mixed content: the element starts with text, or its last child is text.
+    if n.text != 0 { return false }
+    if n.last != 0 && t.at(n.last).tail != 0 { return false }
+    true
+}
+
+fn line_col(s: [u8], at: u64) -> (u64, u64) {
+    let end = std.num.min<u64>(at, s.len())
+    let line = 1u64
+    let col = 1u64
+    for i in 0..end {
+        if s[i] == '\n' { line += 1; col = 1 } else if s[i] < 0x80 || s[i] >= 0xc0 { col += 1 }
+    }
+    (line, col)
+}
+
+/// The message lxml would give.
+pub fn message(src: [u8], f: Fault) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let name = src[std.num.min<u64>(f.from, src.len())..std.num.min<u64>(f.from + f.len, src.len())]
+    let open = src[std.num.min<u64>(f.open, src.len())..std.num.min<u64>(f.open + f.open_len, src.len())]
+    let (line, col) = line_col(src, f.at)
+    match f.bad {
+        .Empty => o.push_str("Document is empty")
+        .NoStart => o.push_str("Start tag expected, '<' not found")
+        .Extra => o.push_str("Extra content at the end of the document")
+        .Mismatch => {
+            o.push_str("Opening and ending tag mismatch: ")
+            o.push_bytes(open)
+            o.push_str(" line ")
+            o.push_u64(line_col(src, f.open).0)
+            o.push_str(" and ")
+            o.push_bytes(name)
+        }
+        .Unfinished => {
+            o.push_str("Premature end of data in tag ")
+            o.push_bytes(open)
+            o.push_str(" line ")
+            o.push_u64(line_col(src, f.open).0)
+        }
+        .BadChar => o.push_str("PCDATA invalid Char value")
+        .BadTag => o.push_str("StartTag: invalid element name")
+        .BadAttrName => o.push_str("error parsing attribute name")
+        .NoEnd => o.push_str("expected '>'")
+        .NoSemi => o.push_str("EntityRef: expecting ';'")
+        .BadNum => o.push_str("CharRef: invalid decimal value")
+        .BadAttr => o.push_str("attributes construct error")
+        .NoValue => {
+            o.push_str("Specification mandates value for attribute ")
+            o.push_bytes(name)
+        }
+        .NoQuote => o.push_str("AttValue: \" or ' expected")
+        .Less => o.push_str("Unescaped '<' not allowed in attributes values")
+        .Twice => {
+            o.push_str("Attribute ")
+            o.push_bytes(name)
+            o.push_str(" redefined")
+        }
+        .BadRef => o.push_str("xmlParseEntityRef: no name")
+        .Undefined => {
+            o.push_str("Entity '")
+            o.push_bytes(name)
+            o.push_str("' not defined")
+        }
+        .Comment => o.push_str("Comment not terminated")
+        .Pi => o.push_str("xmlParsePI : no target name")
+        .CData => o.push_str("CData section not finished")
+        .CDataEnd => o.push_str("Sequence ']]>' not allowed in content")
+        .Doctype => o.push_str("DOCTYPE improperly terminated")
+        .Prefix => o.push_str("Namespace prefix is not defined")
+        .Utf8 => o.push_str("Invalid bytes in character encoding")
+        .Decl => o.push_str("Malformed XML declaration")
+        .Deep => o.push_str("Excessive depth in document: 256, use XML_PARSE_HUGE option")
+        .LongText => o.push_str("Resource limit exceeded: Text node too long, try XML_PARSE_HUGE")
+        .LongValue => o.push_str("Resource limit exceeded: Buffer size limit exceeded, try XML_PARSE_HUGE\n")
+        .LongData => o.push_str("CData section too big found")
+        .LongComment => o.push_str("Comment too big found")
+        .Custom => o.push_str("python-docx-blood does not expand entities of a DTD in attribute values")
+        .Uri => {
+            o.push_bytes(name)
+            o.push_str(": '")
+            o.push_bytes(open)
+            o.push_str("' is not a valid URI")
+        }
+        .Big => o.push_str("python-docx-blood does not read XML over 4 GB")
+    }
+    o.push_str(", line ")
+    o.push_u64(line)
+    o.push_str(", column ")
+    o.push_u64(col)
+    o
+}

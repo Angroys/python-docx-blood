@@ -1,0 +1,89 @@
+/// Which namespace names libxml2 takes for a URI: RFC 3986, with `[` and `]` in fragments too.
+namespace dx
+
+const KIND: [u8; 128] = kinds()
+
+/// 1 for letters, digits and `-._~!$&'()*+,;=`, 2 for `:` and `@`.
+fn kinds() -> [u8; 128] {
+    let k: [u8; 128] = [0u8; 128]
+    for i in 0u64..26 {
+        k[97 + i] = 1
+        k[65 + i] = 1
+    }
+    for i in 0u64..10 { k[48 + i] = 1 }
+    for c in b"-._~!$&'()*+,;=" { k[c] = 1 }
+    k[':'] = 2
+    k['@'] = 2
+    k
+}
+
+fn hex(c: u8) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+/// The end of the run of path characters at `i`; `most` 1 leaves out `:` and `@`.
+fn run(s: [u8], i: u64, most: u8) -> u64 {
+    let k = i
+    while k < s.len() {
+        if s[k] == '%' && k + 2 < s.len() && hex(s[k + 1]) && hex(s[k + 2]) { k += 3; continue }
+        if s[k] >= 128 || KIND[s[k]] == 0 || KIND[s[k]] > most { break }
+        k += 1
+    }
+    k
+}
+
+/// Whether a path, a query and a fragment make up the rest.
+fn rest(s: [u8], i: u64) -> bool {
+    let k = run(s, i, 2)
+    while k < s.len() && s[k] == '/' { k = run(s, k + 1, 2) }
+    if k < s.len() && s[k] == '?' {
+        k += 1
+        loop {
+            k = run(s, k, 2)
+            if k < s.len() && (s[k] == '/' || s[k] == '?') { k += 1 } else { break }
+        }
+    }
+    if k < s.len() && s[k] == '#' {
+        k += 1
+        loop {
+            k = run(s, k, 2)
+            if k < s.len() && (s[k] == '/' || s[k] == '?' || s[k] == '[' || s[k] == ']') { k += 1 } else { break }
+        }
+    }
+    k == s.len()
+}
+
+/// What follows the scheme: perhaps `//` and a host, then the rest.
+fn after_scheme(s: [u8], i: u64) -> bool {
+    if i + 1 < s.len() && s[i] == '/' && s[i + 1] == '/' {
+        let k = i + 2
+        let u = k
+        loop {
+            u = run(s, u, 1)
+            if u < s.len() && s[u] == ':' { u += 1 } else { break }
+        }
+        if u < s.len() && s[u] == '@' { k = u + 1 }
+        if k < s.len() && s[k] == '[' {
+            while k < s.len() && s[k] != ']' { k += 1 }
+            if k == s.len() { return false }
+            k += 1
+        } else { k = run(s, k, 1) }
+        if k < s.len() && s[k] == ':' {
+            k += 1
+            if k == s.len() || s[k] < '0' || s[k] > '9' { return false }
+            while k < s.len() && s[k] >= '0' && s[k] <= '9' { k += 1 }
+        }
+        if k < s.len() && s[k] != '/' && s[k] != '?' && s[k] != '#' { return false }
+        return rest(s, k)
+    }
+    rest(s, i)
+}
+
+pub fn is_uri(s: [u8]) -> bool {
+    if s.len() > 0 && s[0] < 128 && ((s[0] | 32) >= 'a' && (s[0] | 32) <= 'z') {
+        let k: u64 = 1
+        while k < s.len() && (((s[k] | 32) >= 'a' && (s[k] | 32) <= 'z') || (s[k] >= '0' && s[k] <= '9') || s[k] == '+' || s[k] == '-' || s[k] == '.') { k += 1 }
+        if k < s.len() && s[k] == ':' && after_scheme(s, k + 1) { return true }
+    }
+    // Without a scheme the first part of the path has no colon.
+    for c in s[..run(s, 0, 2)] { if c == ':' { return false } }
+    after_scheme(s, 0)
+}

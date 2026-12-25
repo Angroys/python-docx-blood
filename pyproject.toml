@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-docx-blood"
+version = "1.2.0"
+description = "python-docx 1.2.0 rebuilt in Blood: read, create and change Word .docx files"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[tool.setuptools.packages.find]
+include = ["docx_blood*"]
+
+[tool.setuptools.package-data]
+docx_blood = ["libdx.*", "templates/*"]

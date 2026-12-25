@@ -1,0 +1,172 @@
+/// The size and resolution in the header of an image file.
+namespace dx
+
+@derive(Copy)
+pub struct Picture { kind: u64, w: u64, h: u64, dx: u64, dy: u64 }
+
+@derive(Copy, Eq)
+pub enum PicErr { Unknown, Short, NoHeader, Ended, NoApp0, NoApp1, NoFrame, Struct, Type, Text, Zero }
+
+/// Stands for Python's `None`.
+pub const MISSING: u64 = 0xffff_ffff_ffff_ffff
+const PNG: u64 = 1
+const JPEG: u64 = 2
+const GIF: u64 = 3
+const TIFF: u64 = 4
+const BMP: u64 = 5
+
+fn num(s: [u8], at: u64, n: u64, big: bool) -> u64 fails { PicErr } {
+    if at + n > s.len() { fail .Short }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | s[if big { at + i } else { at + n - 1 - i }].to_u64() }
+    v
+}
+
+/// Python's `int(round(x))`.
+fn whole(x: f64) -> u64 { x.round_ties_even().to_u64() }
+
+fn starts(s: [u8], at: u64, what: [u8]) -> bool { at + what.len() <= s.len() && std.bytes.eq(s[at..at + what.len()], what) }
+
+pub fn picture(s: [u8]) -> Picture fails { PicErr } {
+    if starts(s, 0, b"\x89PNG\r\n\x1a\n") { return png(s)? }
+    if starts(s, 6, b"JFIF") { return jpeg(s, false)? }
+    if starts(s, 6, b"Exif") { return jpeg(s, true)? }
+    if starts(s, 0, b"GIF87a") || starts(s, 0, b"GIF89a") {
+        if s.len() < 10 { fail .Struct }
+        return Picture { kind: GIF, w: num(s, 6, 2, false)?, h: num(s, 8, 2, false)?, dx: 72, dy: 72 }
+    }
+    if starts(s, 0, b"MM\x00*") || starts(s, 0, b"II*\x00") { return tiff(s, true)? }
+    if starts(s, 0, b"BM") {
+        let w = num(s, 18, 4, false)?
+        let h = num(s, 22, 4, false)?
+        let x = num(s, 38, 4, false)?
+        let y = num(s, 42, 4, false)?
+        return Picture { kind: BMP, w, h, dx: if x == 0 { 96 } else { whole(x.to_f64() * 0.0254) }, dy: if y == 0 { 96 } else { whole(y.to_f64() * 0.0254) } }
+    }
+    fail .Unknown
+}
+
+fn png(s: [u8]) -> Picture fails { PicErr } {
+    let p = Picture { kind: PNG, w: MISSING, h: 0, dx: 72, dy: 72 }
+    let at: u64 = 8
+    let phys = false
+    loop {
+        let len = num(s, at, 4, true)?
+        if at + 8 > s.len() { fail .Short }
+        if !std.bytes.is_valid_utf8(s[at + 4..at + 8]) { fail .Text }
+        let d = at + 8
+        if starts(s, at + 4, b"IHDR") {
+            let w = num(s, d, 4, true)?
+            let h = num(s, d + 4, 4, true)?
+            if p.w == MISSING { p.w = w; p.h = h }
+        } else if starts(s, at + 4, b"pHYs") {
+            let x = num(s, d, 4, true)?
+            let y = num(s, d + 4, 4, true)?
+            let unit = num(s, d + 8, 1, true)?
+            if !phys && unit == 1 {
+                if x != 0 { p.dx = whole(x.to_f64() * 0.0254) }
+                if y != 0 { p.dy = whole(y.to_f64() * 0.0254) }
+            }
+            phys = true
+        } else if starts(s, at + 4, b"IEND") { break }
+        at += 12 + len
+    }
+    if p.w == MISSING { fail .NoHeader }
+    p
+}
+
+fn jpeg(s: [u8], exif: bool) -> Picture fails { PicErr } {
+    let p = Picture { kind: JPEG, w: MISSING, h: 0, dx: MISSING, dy: 0 }
+    let start: u64 = 0
+    loop {
+        let k = start
+        let code: u8 = 0
+        while code == 0 {
+            while k < s.len() && s[k] != 0xff { k += 1 }
+            while k < s.len() && s[k] == 0xff { k += 1 }
+            if k >= s.len() { fail .Ended }
+            code = s[k]
+        }
+        let at = k + 1
+        let alone = code == 1 || (code >= 0xd0 && code <= 0xd9)
+        let len = if alone { 0 } else { num(s, at, 2, true)? }
+        if code == 0xe0 {
+            let unit = num(s, at + 9, 1, true)?
+            let x = num(s, at + 10, 2, true)?
+            let y = num(s, at + 12, 2, true)?
+            if !exif && p.dx == MISSING {
+                p.dx = if unit == 1 { x } else if unit == 2 { whole(x.to_f64() * 2.54) } else { 72 }
+                p.dy = if unit == 1 { y } else if unit == 2 { whole(y.to_f64() * 2.54) } else { 72 }
+            }
+        } else if code == 0xe1 {
+            let x: u64 = 72
+            let y: u64 = 72
+            if starts(s, at + 2, b"Exif\x00\x00") {
+                let a = std.num.min<u64>(at + 8, s.len())
+                let b = if len < 8 { s.len() } else { std.num.min<u64>(at + len, s.len()) }
+                let t = tiff(s[a..std.num.max<u64>(a, b)], false)?
+                x = t.dx
+                y = t.dy
+            }
+            if exif && p.dx == MISSING { p.dx = x; p.dy = y }
+        } else if code >= 0xc0 && code <= 0xcf && code != 0xc4 && code != 0xc8 && code != 0xcc {
+            let h = num(s, at + 3, 2, true)?
+            let w = num(s, at + 5, 2, true)?
+            if p.w == MISSING { p.w = w; p.h = h }
+        }
+        if code == 0xd9 || code == 0xda { break }
+        start = at + len
+    }
+    if p.w == MISSING { fail .NoFrame }
+    if p.dx == MISSING { if exif { fail .NoApp1 }
+        fail .NoApp0 }
+    p
+}
+
+/// A tag's value: 0 there is none, 1 a number, 2 something Python would have as text.
+@derive(Copy)
+struct Field { kind: u32 = 0, x: f64 = 0.0 }
+
+/// `sized` is false for the TIFF in a JPEG, where only the resolution counts.
+fn tiff(s: [u8], sized: bool) -> Picture fails { PicErr } {
+    let big = starts(s, 0, b"MM")
+    let from = num(s, 4, 4, big)?
+    let n = num(s, from, 2, big)?
+    let w = Field {}
+    let h = Field {}
+    let rx = Field {}
+    let ry = Field {}
+    let unit = Field {}
+    for i in 0..n {
+        let at = from + 2 + i * 12
+        let ty = num(s, at + 2, 2, big)?
+        let tag = num(s, at, 2, big)?
+        let count = num(s, at + 4, 4, big)?
+        let off = num(s, at + 8, 4, big)?
+        let f = Field { kind: 2 }
+        if ty == 2 {
+            if count == 0 { fail .Struct }
+            if off + count - 1 > s.len() { fail .Short }
+            if !std.bytes.is_valid_utf8(s[off..off + count - 1]) { fail .Text }
+        } else if ty == 3 && count == 1 { f = Field { kind: 1, x: num(s, at + 8, 2, big)?.to_f64() } }
+        else if ty == 4 && count == 1 { f = Field { kind: 1, x: off.to_f64() } }
+        else if ty == 5 && count == 1 {
+            let a = num(s, off, 4, big)?
+            let b = num(s, off + 4, 4, big)?
+            if b == 0 { fail .Zero }
+            f = Field { kind: 1, x: a.to_f64() / b.to_f64() }
+        }
+        if tag == 256 { w = f } else if tag == 257 { h = f } else if tag == 282 { rx = f } else if tag == 283 { ry = f } else if tag == 296 { unit = f }
+    }
+    if sized && (w.kind == 2 || h.kind == 2) { fail .Type }
+    Picture {
+        kind: TIFF, w: if w.kind == 0 { MISSING } else { w.x.to_u64() }, h: if h.kind == 0 { MISSING } else { h.x.to_u64() },
+        dx: dots(rx, unit)?, dy: dots(ry, unit)?,
+    }
+}
+
+fn dots(r: Field, unit: Field) -> u64 fails { PicErr } {
+    if r.kind == 0 || (unit.kind == 1 && unit.x == 1.0) { return 72 }
+    if r.kind == 2 { fail .Type }
+    whole(if unit.kind == 0 || (unit.kind == 1 && unit.x == 2.0) { r.x } else { r.x * 2.54 })
+}
