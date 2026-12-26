@@ -1,7 +1,6 @@
-# python-docx-blood
+# python-docx-blood: a python-docx alternative in Blood for reading and writing docx files
 
-python-docx 1.2.0 rebuilt in [Blood](https://github.com/anomalyco/blood): the same modules, names, arguments, results
-and errors, under the import name `docx_blood`. It needs neither lxml nor python-docx.
+python-docx-blood is an independent rewrite of [python-docx](https://github.com/python-openxml/python-docx) 1.2.0 in [Blood](https://github.com/anomalyco/blood) that reads and writes docx files with the same modules, names, arguments, results, and errors under the import name `docx_blood`. It is for Python users who want python-docx without depending on lxml or python-docx, with XML, XPath, zip, and image header work handled in Blood via ctypes. Installing the wheel also lets existing `import docx` code use this version on macOS 15 with Apple silicon, while `BLOOD_OFF=docx` switches back to the original if installed.
 
 ```python
 from docx_blood import Document
@@ -13,6 +12,8 @@ print([[c.text for c in r.cells] for t in d.tables for r in t.rows])
 
 Blood does the XML (parsing, tree, XPath, writing), the text of paragraphs and tables, reading and writing the zip file,
 and image headers. The Python part holds the classes and calls it through ctypes.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -83,6 +84,20 @@ Same process, same calls, medians in ms (clock time; other programs were busy, s
 Peak memory of a process that reads the file: small 42.1 and 31.0 MB, medium 44.7 and 32.0 MB, large 83.9 and 76.6 MB.
 
 `bench/bench.py` and `bench/memory.py` repeat this; `bench/make_files.py` writes the files.
+
+## Questions
+
+### Can python-docx-blood replace python-docx in existing Python code?
+
+It can replace python-docx for most public API usage, passing 1,506 of 1,510 original tests under unchanged import docx and all 650 behaviour scenarios. However, elements are not real lxml objects, so code using lxml functions, cssselect, sourceline, tag renaming, XPath variables or extension functions, or private image parsers will not work. It is an independent project and is not affiliated with python-docx.
+
+### How fast is python-docx-blood compared to python-docx?
+
+In benchmarks measured by this project on an M4 Mac with Python 3.13, one mixed task took 35 ms with 64 MB peak memory compared to 90.6 ms and 101 MB for python-docx. Reading 10,000 paragraphs and 60 tables took a median of 134.24 ms versus 2197.36 ms, and writing 300 paragraphs and a table took 473.00 ms versus 812.38 ms.
+
+### Does python-docx-blood require lxml, python-docx, or the Blood compiler to install?
+
+No, it needs neither lxml nor python-docx. On macOS 15 or later with Apple silicon, you can install the prebuilt wheel from the latest release with pip and no compiler or Blood setup. Building from source requires Blood 0.0.23 and Python 3.9 or later.
 
 ## Licence
 
